@@ -370,7 +370,10 @@ priv fn cmd_submit(db_path: str, json_mode: bool, args: [str]) -> CliOutcome nee
     let gcs_inputs: Vec<str> = []
     let gcs_outputs: Vec<str> = []
     let cleanup_code = ""
-    let submitted_by = "cli"
+    let submitted_by = match std.sys.Env.var("ANTIGRAVITY_CONVERSATION_ID") {
+        .Some(cid) => if cid.trim().is_empty() { "cli" } else { "agy:${cid.trim()}" },
+        .None => "cli",
+    }
     let ext_ticket = ""
     let timeout_s: i64 = plasma_core.DEFAULT_CELL_TIMEOUT_S
 

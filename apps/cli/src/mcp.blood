@@ -132,9 +132,17 @@ priv fn handle_mcp_tool(
                     fail CliError { msg: "provide either `cells` or non-empty `code`" }
                 }
                 let eff_bucket = if a.gcs_bucket.trim().is_empty() { default_gcs_bucket() } else { a.gcs_bucket }
+                let eff_by = if a.submitted_by.trim().is_empty() || a.submitted_by == "mcp-agent" {
+                    match std.sys.Env.var("ANTIGRAVITY_CONVERSATION_ID") {
+                        .Some(cid) => if cid.trim().is_empty() { "mcp-agent" } else { "agy:${cid.trim()}" },
+                        .None => "mcp-agent",
+                    }
+                } else {
+                    a.submitted_by
+                }
                 let res = store.submit_job(SubmitJobInput {
                     title: a.title,
-                    submitted_by: a.submitted_by,
+                    submitted_by: eff_by,
                     external_ticket: a.external_ticket,
                     priority: a.priority,
                     min_tier: a.min_tier,
