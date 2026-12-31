@@ -1,0 +1,781 @@
+/// Plasma CLI — Blood 0.0.28 Colab GPU daemon, SQLite cell-ticket scheduler, and stdio MCP server.
+namespace plasma_cli
+
+pub struct CliOutcome {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+priv struct GlobalOpts {
+    db_path: str
+    json_mode: bool
+    rest: Vec<str>
+}
+
+priv fn ok_out(text: str) -> CliOutcome {
+    CliOutcome { exit_code: 0u8, stdout: text.clone(), stderr: "" }
+}
+
+priv fn err_out(msg: str, json_mode: bool, code: u8) -> CliOutcome {
+    if json_mode {
+        return CliOutcome {
+            exit_code: code,
+            stdout: plasma_core.format_error_json(msg),
+            stderr: "",
+        }
+    }
+    CliOutcome { exit_code: code, stdout: "", stderr: "error: ${msg}" }
+}
+
+priv fn extract_globals(args: [str], default_db: str) -> GlobalOpts {
+    let db = default_db.clone()
+    let json_mode = false
+    let rest: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            json_mode = true
+        } else if a == "--format" && (i + 1u64) < args.len() && args[i + 1u64] == "json" {
+            json_mode = true
+            i = i + 1u64
+        } else if a == "--db" && (i + 1u64) < args.len() {
+            db = args[i + 1u64].clone()
+            i = i + 1u64
+        } else {
+            rest.push(a.clone())
+        }
+        i = i + 1u64
+    }
+    GlobalOpts { db_path: db, json_mode: json_mode, rest: rest }
+}
+
+priv fn help_text() -> str {
+    """
+plasma ${plasma_core.VERSION} — Colab GPU daemon, SQLite cell-ticket scheduler & MCP server
+
+USAGE:
+  plasma [--json] [--db PATH] <command> [options]
+
+COMMANDS:
+  daemon run|start|stop|status   Manage the central Colab GPU daemon (boot-acquire -> drain queue -> keep hot)
+  status                         Show daemon phase, live GPU, VRAM, burn rate, queue & quota
+  quota                          Show rolling create_runtime_requests budget & Colab CU balance
+  ladder                         Show GPU modeling ladder for a profile
+  submit                         Enqueue a cell-based GPU job ticket (JOB-n)
+  jobs                           List queued, running & finished job tickets
+  job <JOB-n>                    Inspect a ticket and per-cell statuses
+  logs <JOB-n>                   Inspect cell/ticket logs (tail paginated)
+  wait <JOB-n>                   Poll a ticket until terminal state
+  cancel <JOB-n>                 Cancel a queued or running ticket
+  upgrade                        Request ladder retry when idle on temporary T4
+  disconnect                     Terminate active GPU (REQUIRES --i-have-user-approval --reason ...)
+  mcp                            Run native stdio MCP server
+  guide                          Print 1-screen agent playbook
+
+EXAMPLES:
+  plasma daemon start --profile modeling
+  plasma status --json
+  plasma submit --title "OptiX bake" --file bake.py --min-tier L4 --optix --gcs-prefix colab-staging/ship/
+  plasma wait JOB-1 --json
+"""
+}
+
+priv fn cmd_status(db_path: str, json_mode: bool) -> CliOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    try {
+        let store = PlasmaStore.open(db_path)?
+        defer PlasmaStore.close(move store)
+        let rep = build_status_report(mut store, now_unix_s())?
+        if json_mode {
+            ok_out(std.json.encode(rep))
+        } else {
+            ok_out(plasma_core.format_status_text(rep))
+        }
+    } catch {
+        CliError { msg } => err_out(msg, json_mode, 2u8)
+    }
+}
+
+priv fn cmd_quota(db_path: str, json_mode: bool, args: [str]) -> CliOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let explicit_proj: str = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--project" && (i + 1u64) < args.len() {
+            explicit_proj = args[i + 1u64].clone()
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    try {
+        let store = PlasmaStore.open(db_path)?
+        defer PlasmaStore.close(move store)
+        let q = store.load_quota_summary(now_unix_s())?
+        let r = store.load_runtime()?
+        let proj = if !explicit_proj.is_empty() { explicit_proj } else { r.project.clone() }
+        let ccu_bal = r.cu_balance
+        let ccu_burn = r.burn_rate_hr
+        let active_n: i64 = if r.active { 1i64 } else { 0i64 }
+        let elig: Vec<str> = ["G4", "H100", "A100", "L4", "T4"]
+
+        let tools_res = try resolve_tools()
+        if tools_res is .Ok(tools) {
+            let st_dir = parent_dir(db_path)
+            let eff_dir = if st_dir.is_empty() { default_state_dir() } else { st_dir }
+            if proj.is_empty() {
+                let p_res = try resolve_quota_project("", tools.clone())
+                if p_res is .Ok(p) {
+                    proj = p
+                }
+            }
+            let ccu_res = try get_ccu_snapshot(tools, eff_dir)
+            if ccu_res is .Ok(ccu) {
+                ccu_bal = ccu.current_balance
+                ccu_burn = ccu.burn_rate_hr
+                active_n = ccu.active_assignments
+                elig = ccu.eligible_gpus
+            }
+        }
+        let rep = plasma_core.QuotaReport {
+            ok: true,
+            project: proj,
+            quota: q,
+            cu_balance: ccu_bal,
+            burn_rate_hr: ccu_burn,
+            active_assignments: active_n,
+            eligible_gpus: elig,
+        }
+        if json_mode {
+            return ok_out(std.json.encode(rep))
+        }
+        ok_out("PROJECT: ${rep.project}\nCREATE:  1m=${rep.quota.used_1m}/${rep.quota.limit_1m} | 4h=${rep.quota.used_4h}/${rep.quota.limit_4h} (rem=${rep.quota.remaining_4h}) | 24h=${rep.quota.used_24h}/${rep.quota.limit_24h} (rem=${rep.quota.remaining_24h})\nBILLING: ${rep.cu_balance} CU | burn=${rep.burn_rate_hr} CU/hr | active=${rep.active_assignments}\nELIGIBLE: ${std.text.join(rep.eligible_gpus, ", ")}")
+    } catch {
+        CliError { msg } => err_out(msg, json_mode, 2u8)
+    }
+}
+
+priv fn cmd_ladder(args: [str], json_mode: bool) -> CliOutcome {
+    let profile = "modeling"
+    let custom = ""
+    let min_tier = "T4"
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--profile" && (i + 1u64) < args.len() {
+            profile = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--ladder" && (i + 1u64) < args.len() {
+            custom = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--min-tier" && (i + 1u64) < args.len() {
+            min_tier = args[i + 1u64].clone()
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let rungs = try {
+        plasma_core.resolve_ladder(profile, custom, min_tier)?
+    } catch {
+        e => return err_out(e.msg, json_mode, 2u8)
+    }
+    if json_mode {
+        return ok_out(std.json.encode(rungs))
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("Greedy GPU Ladder (profile=${profile}, min_tier=${min_tier}):\n")
+    let k: u64 = 0u64
+    while k < rungs.len() {
+        let r = rungs[k]
+        let rt = if r.has_optix { "OptiX/RT" } else { "CUDA" }
+        b.push_str("  ${k + 1u64}. ${r.label} | ${r.vram_label} | ${rt} | ~${r.burn_cu_hr} CU/hr | ${r.arch_label}\n")
+        k = k + 1u64
+    }
+    ok_out(b.to_str() ?? "")
+}
+
+priv fn parse_daemon_opts(db_path: str, args: [str]) -> DaemonOptions fails { CliError } {
+    let opts = DaemonOptions {
+        db_path: db_path.clone(),
+        project: "",
+        profile: "modeling",
+        custom_ladder: "",
+        min_tier: "T4",
+        allow_t4_stay: false,
+        t4_retry_interval_s: plasma_core.DEFAULT_T4_RETRY_INTERVAL_S,
+        heartbeat_interval_s: plasma_core.DEFAULT_HEARTBEAT_INTERVAL_S,
+        poll_interval_s: plasma_core.DEFAULT_POLL_INTERVAL_S,
+        once: false,
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--project" && (i + 1u64) < args.len() {
+            opts.project = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--profile" && (i + 1u64) < args.len() {
+            opts.profile = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--ladder" && (i + 1u64) < args.len() {
+            opts.custom_ladder = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--min-tier" && (i + 1u64) < args.len() {
+            opts.min_tier = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--allow-t4-stay" {
+            opts.allow_t4_stay = true
+        } else if a == "--t4-retry-s" && (i + 1u64) < args.len() {
+            opts.t4_retry_interval_s = parse_i64_or(args[i + 1u64], plasma_core.DEFAULT_T4_RETRY_INTERVAL_S)
+            i = i + 1u64
+        } else if a == "--heartbeat-s" && (i + 1u64) < args.len() {
+            opts.heartbeat_interval_s = parse_i64_or(args[i + 1u64], plasma_core.DEFAULT_HEARTBEAT_INTERVAL_S)
+            i = i + 1u64
+        } else if a == "--poll-s" && (i + 1u64) < args.len() {
+            opts.poll_interval_s = parse_i64_or(args[i + 1u64], plasma_core.DEFAULT_POLL_INTERVAL_S)
+            i = i + 1u64
+        } else if a == "--once" {
+            opts.once = true
+        } else {
+            fail CliError { msg: "unknown daemon option: ${a}" }
+        }
+        i = i + 1u64
+    }
+    opts
+}
+
+priv fn shell_quote(s: str) -> str {
+    let escaped = s.replace("'", "'\"'\"'")
+    "'${escaped}'"
+}
+
+priv fn cmd_daemon(db_path: str, json_mode: bool, args: [str]) -> CliOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() {
+        return err_out("usage: plasma daemon <run|start|stop|status> [options]", json_mode, 2u8)
+    }
+    let sub = args[0]
+    let sub_args = args[1u64..args.len()].to_vec()
+    if sub == "status" {
+        return cmd_status(db_path, json_mode)
+    }
+    if sub == "stop" {
+        try {
+            let store = PlasmaStore.open(db_path)?
+            defer PlasmaStore.close(move store)
+            let d = store.load_daemon()?
+            store.request_daemon_stop()?
+            let msg = if is_pid_alive(d.pid) {
+                "signalled daemon pid=${d.pid} to stop cleanly (Colab GPU VM NOT disconnected)"
+            } else {
+                "no live daemon process found (stop flag recorded)"
+            }
+            let res = plasma_core.ActionResultView { ok: true, action: "daemon_stop", target: "${d.pid}", message: msg }
+            return if json_mode { ok_out(std.json.encode(res)) } else { ok_out(res.message) }
+        } catch {
+            CliError { msg } => return err_out(msg, json_mode, 2u8)
+        }
+    }
+    if sub == "run" {
+        try {
+            let opts = parse_daemon_opts(db_path, sub_args.view_of())?
+            let code = run_daemon(opts)?
+            return CliOutcome { exit_code: code, stdout: "", stderr: "" }
+        } catch {
+            CliError { msg } => return err_out(msg, json_mode, 2u8)
+        }
+    }
+    if sub == "start" {
+        try {
+            let opts = parse_daemon_opts(db_path, sub_args.view_of())?
+            let d = {
+                let store = PlasmaStore.open(db_path)?
+                defer PlasmaStore.close(move store)
+                store.load_daemon()?
+            }
+            if is_pid_alive(d.pid) {
+                let res = plasma_core.ActionResultView {
+                    ok: true,
+                    action: "daemon_start",
+                    target: "${d.pid}",
+                    message: "plasma daemon already running (pid=${d.pid}, phase=${d.phase})",
+                }
+                return if json_mode { ok_out(std.json.encode(res)) } else { ok_out(res.message) }
+            }
+            let self_bin = try {
+                std.sys.Process.self_path()?
+            } catch {
+                e => fail CliError { msg: "could not resolve plasma binary path: ${e}" }
+            }
+            let st_dir = parent_dir(db_path)
+            let eff_dir = if st_dir.is_empty() { default_state_dir() } else { st_dir }
+            let _ = try std.sys.Fs.make_dir_all(eff_dir)
+            let log_file = "${eff_dir}/daemon.log"
+
+            let cmd_line = std.bytes.Bytes.new()
+            cmd_line.push_str("nohup ")
+            cmd_line.push_str(shell_quote(self_bin))
+            cmd_line.push_str(" --db ")
+            cmd_line.push_str(shell_quote(opts.db_path))
+            cmd_line.push_str(" daemon run --profile ")
+            cmd_line.push_str(shell_quote(opts.profile))
+            cmd_line.push_str(" --min-tier ")
+            cmd_line.push_str(shell_quote(opts.min_tier))
+            cmd_line.push_str(" --t4-retry-s ${opts.t4_retry_interval_s} --heartbeat-s ${opts.heartbeat_interval_s} --poll-s ${opts.poll_interval_s}")
+            if !opts.project.is_empty() {
+                cmd_line.push_str(" --project ")
+                cmd_line.push_str(shell_quote(opts.project))
+            }
+            if !opts.custom_ladder.is_empty() {
+                cmd_line.push_str(" --ladder ")
+                cmd_line.push_str(shell_quote(opts.custom_ladder))
+            }
+            if opts.allow_t4_stay {
+                cmd_line.push_str(" --allow-t4-stay")
+            }
+            cmd_line.push_str(" >> ")
+            cmd_line.push_str(shell_quote(log_file))
+            cmd_line.push_str(" 2>&1 < /dev/null & echo $!")
+
+            let sh = std.sys.command("/bin/sh")
+            std.sys.arg(mut sh, "-c")
+            std.sys.arg(mut sh, cmd_line.to_str() ?? "")
+            let out = try {
+                std.sys.Process.run_status(sh)?
+            } catch {
+                e => fail CliError { msg: "failed to spawn background daemon: ${e}" }
+            }
+            let pid_str = out.stdout.trim()
+            let res = plasma_core.ActionResultView {
+                ok: true,
+                action: "daemon_start",
+                target: pid_str.clone(),
+                message: "started plasma daemon (pid=${pid_str}, log=${log_file}); poll `plasma status` for boot progress",
+            }
+            return if json_mode { ok_out(std.json.encode(res)) } else { ok_out(res.message) }
+        } catch {
+            CliError { msg } => return err_out(msg, json_mode, 2u8)
+        }
+    }
+    err_out("unknown daemon subcommand: ${sub} (expected run|start|stop|status)", json_mode, 2u8)
+}
+
+priv fn cmd_submit(db_path: str, json_mode: bool, args: [str]) -> CliOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let title = ""
+    let code = ""
+    let file_path = ""
+    let cells_json_path = ""
+    let priority: i64 = 1i64
+    let min_tier = "L4"
+    let needs_optix = false
+    let gcs_bucket = default_gcs_bucket()
+    let gcs_prefix = ""
+    let gcs_inputs: Vec<str> = []
+    let gcs_outputs: Vec<str> = []
+    let cleanup_code = ""
+    let submitted_by = "cli"
+    let ext_ticket = ""
+    let timeout_s: i64 = plasma_core.DEFAULT_CELL_TIMEOUT_S
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--title" && (i + 1u64) < args.len() {
+            title = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if (a == "--code" || a == "-c") && (i + 1u64) < args.len() {
+            code = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if (a == "--file" || a == "-f") && (i + 1u64) < args.len() {
+            file_path = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--cells-json" && (i + 1u64) < args.len() {
+            cells_json_path = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--priority" && (i + 1u64) < args.len() {
+            priority = parse_i64_or(args[i + 1u64], 1i64)
+            i = i + 1u64
+        } else if a == "--min-tier" && (i + 1u64) < args.len() {
+            min_tier = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--optix" {
+            needs_optix = true
+        } else if a == "--gcs-bucket" && (i + 1u64) < args.len() {
+            gcs_bucket = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--gcs-prefix" && (i + 1u64) < args.len() {
+            gcs_prefix = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--gcs-in" && (i + 1u64) < args.len() {
+            gcs_inputs.push(args[i + 1u64].clone())
+            i = i + 1u64
+        } else if a == "--gcs-out" && (i + 1u64) < args.len() {
+            gcs_outputs.push(args[i + 1u64].clone())
+            i = i + 1u64
+        } else if a == "--cleanup-code" && (i + 1u64) < args.len() {
+            cleanup_code = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--by" && (i + 1u64) < args.len() {
+            submitted_by = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--ticket" && (i + 1u64) < args.len() {
+            ext_ticket = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--timeout-s" && (i + 1u64) < args.len() {
+            timeout_s = parse_i64_or(args[i + 1u64], plasma_core.DEFAULT_CELL_TIMEOUT_S)
+            i = i + 1u64
+        } else {
+            return err_out("unknown submit option: ${a}", json_mode, 2u8)
+        }
+        i = i + 1u64
+    }
+
+    let cells: Vec<plasma_core.CellSpec> = []
+    if !cells_json_path.is_empty() {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(cells_json_path)
+        let raw = match raw_opt {
+            .Some(s) => s,
+            .None => return err_out("failed reading cells json ${cells_json_path}", json_mode, 2u8),
+        }
+        cells = try {
+            std.json.decode<Vec<plasma_core.CellSpec>>(raw)?
+        } catch {
+            e => return err_out("invalid cells json: ${e.format()}", json_mode, 2u8)
+        }
+    } else if !file_path.is_empty() {
+        let body_opt: Option<str> = try std.sys.Fs.read_text(file_path)
+        let body = match body_opt {
+            .Some(s) => s,
+            .None => return err_out("failed reading script ${file_path}", json_mode, 2u8),
+        }
+        let cname = std.path.file_name(file_path) ?? "main"
+        cells.push(plasma_core.CellSpec { name: cname, code: body, timeout_s: timeout_s })
+    } else if !code.trim().is_empty() {
+        cells.push(plasma_core.CellSpec { name: "main", code: code, timeout_s: timeout_s })
+    } else {
+        return err_out("submit requires --code, --file, or --cells-json", json_mode, 2u8)
+    }
+
+    try {
+        let store = PlasmaStore.open(db_path)?
+        defer PlasmaStore.close(move store)
+        let res = store.submit_job(SubmitJobInput {
+            title: title,
+            submitted_by: submitted_by,
+            external_ticket: ext_ticket,
+            priority: priority,
+            min_tier: min_tier,
+            needs_optix: needs_optix,
+            gcs_bucket: gcs_bucket,
+            gcs_prefix: gcs_prefix,
+            gcs_inputs: gcs_inputs,
+            gcs_outputs: gcs_outputs,
+            cleanup_code: cleanup_code,
+            cells: cells,
+        }, now_unix_s())?
+        if json_mode {
+            ok_out(std.json.encode(res))
+        } else {
+            ok_out("SUBMITTED ${res.ticket_key} [queued] cells=${res.cell_count} (incl. auto-cleanup) work_dir=${res.work_dir} daemon=${res.daemon_phase} gpu=${res.active_gpu_tier}")
+        }
+    } catch {
+        CliError { msg } => err_out(msg, json_mode, 2u8)
+    }
+}
+
+priv fn cmd_jobs(db_path: str, json_mode: bool, args: [str]) -> CliOutcome needs { std.sys.Clock, std.sys.Fs } {
+    let status_f = ""
+    let by_f = ""
+    let tk_f = ""
+    let limit: u64 = 20u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--status" && (i + 1u64) < args.len() {
+            status_f = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--by" && (i + 1u64) < args.len() {
+            by_f = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--ticket" && (i + 1u64) < args.len() {
+            tk_f = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--limit" && (i + 1u64) < args.len() {
+            let parsed = parse_i64_or(args[i + 1u64], 20i64)
+            limit = if parsed <= 0i64 { 0u64 } else { parsed.to_u64() }
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    try {
+        let store = PlasmaStore.open(db_path)?
+        defer PlasmaStore.close(move store)
+        let list = store.list_jobs(status_f, by_f, tk_f, limit)?
+        if json_mode { ok_out(std.json.encode(list)) } else { ok_out(plasma_core.format_jobs_text(list)) }
+    } catch {
+        CliError { msg } => err_out(msg, json_mode, 2u8)
+    }
+}
+
+priv fn cmd_job_detail(db_path: str, json_mode: bool, args: [str]) -> CliOutcome needs { std.sys.Clock, std.sys.Fs } {
+    if args.is_empty() {
+        return err_out("usage: plasma job <JOB-n>", json_mode, 2u8)
+    }
+    try {
+        let store = PlasmaStore.open(db_path)?
+        defer PlasmaStore.close(move store)
+        let d = store.get_job_detail(args[0])?
+        if json_mode { ok_out(std.json.encode(d)) } else { ok_out(plasma_core.format_job_detail_text(d)) }
+    } catch {
+        CliError { msg } => err_out(msg, json_mode, 2u8)
+    }
+}
+
+priv fn cmd_logs(db_path: str, json_mode: bool, args: [str]) -> CliOutcome needs { std.sys.Clock, std.sys.Fs } {
+    if args.is_empty() {
+        return err_out("usage: plasma logs <JOB-n> [--cell N] [--tail 80]", json_mode, 2u8)
+    }
+    let key = args[0]
+    let cell_idx: i64 = -1i64
+    let tail_n: u64 = 80u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--cell" && (i + 1u64) < args.len() {
+            cell_idx = parse_i64_or(args[i + 1u64], -1i64)
+            i = i + 1u64
+        } else if a == "--tail" && (i + 1u64) < args.len() {
+            let parsed = parse_i64_or(args[i + 1u64], 80i64)
+            tail_n = if parsed <= 0i64 { 0u64 } else { parsed.to_u64() }
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    try {
+        let store = PlasmaStore.open(db_path)?
+        defer PlasmaStore.close(move store)
+        let logs = store.get_job_logs(key, cell_idx, tail_n)?
+        if json_mode {
+            return ok_out(std.json.encode(logs))
+        }
+        let footer = if logs.truncated {
+            "\n(showing last ${logs.shown_lines} of ${logs.total_lines} lines; pass --tail 0 for all)"
+        } else {
+            ""
+        }
+        ok_out("${logs.text}${footer}")
+    } catch {
+        CliError { msg } => err_out(msg, json_mode, 2u8)
+    }
+}
+
+priv fn cmd_wait(db_path: str, json_mode: bool, args: [str]) -> CliOutcome needs { std.sys.Clock, std.sys.Fs } {
+    if args.is_empty() {
+        return err_out("usage: plasma wait <JOB-n> [--poll-s 3] [--timeout-s 1800]", json_mode, 2u8)
+    }
+    let key = args[0]
+    let poll_s: i64 = 3i64
+    let timeout_s: i64 = 1800i64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--poll-s" && (i + 1u64) < args.len() {
+            poll_s = parse_i64_or(args[i + 1u64], 3i64)
+            i = i + 1u64
+        } else if a == "--timeout-s" && (i + 1u64) < args.len() {
+            timeout_s = parse_i64_or(args[i + 1u64], 1800i64)
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let start_s = now_unix_s()
+    while true {
+        let det = try {
+            let store = PlasmaStore.open(db_path)?
+            defer PlasmaStore.close(move store)
+            store.get_job_detail(key)?
+        } catch {
+            CliError { msg } => return err_out(msg, json_mode, 2u8)
+        }
+        if det.status == "succeeded" || det.status == "failed" || det.status == "cancelled" {
+            let code: u8 = if det.status == "succeeded" { 0u8 } else { 1u8 }
+            let out = if json_mode { std.json.encode(det) } else { plasma_core.format_job_detail_text(det) }
+            return CliOutcome { exit_code: code, stdout: out, stderr: "" }
+        }
+        if timeout_s > 0i64 && (now_unix_s() - start_s) >= timeout_s {
+            return err_out("timed out waiting for ${key} (still ${det.status})", json_mode, 1u8)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: poll_s * 1_000_000_000i64 })
+    }
+    err_out("unreachable", json_mode, 2u8)
+}
+
+priv fn cmd_cancel(db_path: str, json_mode: bool, args: [str]) -> CliOutcome needs { std.sys.Clock, std.sys.Fs } {
+    if args.is_empty() {
+        return err_out("usage: plasma cancel <JOB-n>", json_mode, 2u8)
+    }
+    try {
+        let store = PlasmaStore.open(db_path)?
+        defer PlasmaStore.close(move store)
+        let res = store.cancel_job(args[0], now_unix_s())?
+        if json_mode { ok_out(std.json.encode(res)) } else { ok_out("${res.target}: ${res.message}") }
+    } catch {
+        CliError { msg } => err_out(msg, json_mode, 2u8)
+    }
+}
+
+priv fn cmd_upgrade(db_path: str, json_mode: bool) -> CliOutcome needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        let store = PlasmaStore.open(db_path)?
+        defer PlasmaStore.close(move store)
+        let res = store.request_upgrade()?
+        if json_mode { ok_out(std.json.encode(res)) } else { ok_out(res.message) }
+    } catch {
+        CliError { msg } => err_out(msg, json_mode, 2u8)
+    }
+}
+
+priv fn cmd_disconnect(db_path: str, json_mode: bool, args: [str]) -> CliOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let approved = false
+    let reason = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--i-have-user-approval" {
+            approved = true
+        } else if a == "--reason" && (i + 1u64) < args.len() {
+            reason = args[i + 1u64].clone()
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if !approved {
+        return err_out(
+            "REFUSED: Disconnecting a Colab GPU requires EXPLICIT user approval (--i-have-user-approval --reason \"...\"). Policy: keep L4/A100/H100/G4 hot until user approves.",
+            json_mode,
+            1u8,
+        )
+    }
+    if reason.trim().is_empty() {
+        return err_out("disconnect requires --reason \"...\"", json_mode, 2u8)
+    }
+    try {
+        let store = PlasmaStore.open(db_path)?
+        defer PlasmaStore.close(move store)
+        let d = store.load_daemon()?
+        if is_pid_alive(d.pid) {
+            let res = store.approve_disconnect(reason)?
+            return if json_mode { ok_out(std.json.encode(res)) } else { ok_out(res.message) }
+        }
+        // Daemon not running: execute user-approved deletion directly.
+        let r = store.load_runtime()?
+        if r.active && !r.runtime_name.is_empty() {
+            let tools = resolve_tools()?
+            let proj = resolve_quota_project(r.project, tools)?
+            let st_dir = parent_dir(db_path)
+            let eff_dir = if st_dir.is_empty() { default_state_dir() } else { st_dir }
+            delete_public_runtime(tools, eff_dir, proj, r.runtime_name)?
+            store.save_runtime(empty_runtime_record())?
+            let res = plasma_core.ActionResultView {
+                ok: true,
+                action: "disconnect",
+                target: r.runtime_name,
+                message: "deleted ${r.runtime_name} (${r.tier}) directly after explicit user approval: ${reason}",
+            }
+            return if json_mode { ok_out(std.json.encode(res)) } else { ok_out(res.message) }
+        }
+        let res = plasma_core.ActionResultView {
+            ok: true,
+            action: "disconnect",
+            target: "none",
+            message: "no active GPU runtime tracked in database",
+        }
+        if json_mode { ok_out(std.json.encode(res)) } else { ok_out(res.message) }
+    } catch {
+        CliError { msg } => err_out(msg, json_mode, 2u8)
+    }
+}
+
+pub fn dispatch(raw_args: [str]) -> CliOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let g = extract_globals(raw_args, default_db_path())
+    if g.rest.is_empty() {
+        return ok_out(help_text())
+    }
+    let verb = g.rest[0]
+    let sub = g.rest[1u64..g.rest.len()].to_vec()
+    if verb == "--version" || verb == "-V" || verb == "version" {
+        return ok_out("plasma ${plasma_core.VERSION}")
+    }
+    if verb == "--help" || verb == "-h" || verb == "help" {
+        return ok_out(help_text())
+    }
+    if verb == "guide" {
+        return ok_out(plasma_core.format_guide_text())
+    }
+    if verb == "status" {
+        return cmd_status(g.db_path, g.json_mode)
+    }
+    if verb == "quota" {
+        return cmd_quota(g.db_path, g.json_mode, sub.view_of())
+    }
+    if verb == "ladder" {
+        return cmd_ladder(sub.view_of(), g.json_mode)
+    }
+    if verb == "daemon" {
+        return cmd_daemon(g.db_path, g.json_mode, sub.view_of())
+    }
+    if verb == "submit" {
+        return cmd_submit(g.db_path, g.json_mode, sub.view_of())
+    }
+    if verb == "jobs" {
+        return cmd_jobs(g.db_path, g.json_mode, sub.view_of())
+    }
+    if verb == "job" {
+        return cmd_job_detail(g.db_path, g.json_mode, sub.view_of())
+    }
+    if verb == "logs" {
+        return cmd_logs(g.db_path, g.json_mode, sub.view_of())
+    }
+    if verb == "wait" {
+        return cmd_wait(g.db_path, g.json_mode, sub.view_of())
+    }
+    if verb == "cancel" {
+        return cmd_cancel(g.db_path, g.json_mode, sub.view_of())
+    }
+    if verb == "upgrade" {
+        return cmd_upgrade(g.db_path, g.json_mode)
+    }
+    if verb == "disconnect" {
+        return cmd_disconnect(g.db_path, g.json_mode, sub.view_of())
+    }
+    if verb == "mcp" {
+        try {
+            serve_mcp(g.db_path)?
+            return ok_out("")
+        } catch {
+            CliError { msg } => return err_out(msg, g.json_mode, 2u8)
+        }
+    }
+    err_out("unknown command '${verb}'; run `plasma --help` or `plasma guide`", g.json_mode, 2u8)
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out = dispatch(args.view_of())
+        if !out.stdout.is_empty() {
+            if out.stdout.ends_with("\n") {
+                std.sys.Stdio.write_out(out.stdout)?
+            } else {
+                std.sys.Stdio.write_out("${out.stdout}\n")?
+            }
+        }
+        if !out.stderr.is_empty() {
+            if out.stderr.ends_with("\n") {
+                std.sys.Stdio.write_err_bytes(out.stderr)?
+            } else {
+                std.sys.Stdio.write_err_bytes("${out.stderr}\n")?
+            }
+        }
+        if out.exit_code != 0u8 {
+            std.sys.Process.exit(out.exit_code)
+        }
+    }
+}

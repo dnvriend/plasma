@@ -1,0 +1,361 @@
+/// Greedy GPU ladder definitions, tier ranking, T4 upgrade rules, and Public API error classification.
+namespace plasma_core
+
+@derive(Copy, Eq, std.Show)
+pub enum GpuTier {
+    G4,
+    H100,
+    A100HighMem,
+    A100Standard,
+    L4,
+    T4HighMem,
+    T4Standard,
+    Unknown,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum ApiDirective {
+    StepDown,
+    AlreadyActive,
+    RateLimited,
+    FatalAuth,
+    Unknown,
+}
+
+@derive(std.Json, Eq)
+pub struct LadderRung {
+    pub label: str
+    pub accelerator: str
+    pub shape: str
+    pub variant: str
+    pub vram_label: str
+    pub arch_label: str
+    pub burn_cu_hr: str
+    pub has_optix: bool
+    pub rank: i64
+}
+
+pub fn tier_rank(t: GpuTier) -> i64 {
+    match t {
+        GpuTier.G4 => 60i64,
+        GpuTier.H100 => 55i64,
+        GpuTier.A100HighMem => 50i64,
+        GpuTier.A100Standard => 45i64,
+        GpuTier.L4 => 40i64,
+        GpuTier.T4HighMem => 20i64,
+        GpuTier.T4Standard => 10i64,
+        GpuTier.Unknown => 0i64,
+    }
+}
+
+pub fn tier_label(t: GpuTier) -> str {
+    match t {
+        GpuTier.G4 => "G4",
+        GpuTier.H100 => "H100",
+        GpuTier.A100HighMem => "A100:HIGHMEM",
+        GpuTier.A100Standard => "A100:STANDARD",
+        GpuTier.L4 => "L4",
+        GpuTier.T4HighMem => "T4:HIGHMEM",
+        GpuTier.T4Standard => "T4:STANDARD",
+        GpuTier.Unknown => "UNKNOWN",
+    }
+}
+
+pub fn tier_from_spec(accelerator: str, shape: str) -> GpuTier {
+    let acc = std.text.ascii_upper_str(accelerator.trim())
+    let sh = std.text.ascii_upper_str(shape.trim())
+    let is_hm = sh == "SHAPE_HIGHMEM" || sh == "HIGHMEM" || sh == "HIGH_RAM" || sh == "HM"
+    if acc == "G4" {
+        return GpuTier.G4
+    }
+    if acc == "H100" {
+        return GpuTier.H100
+    }
+    if acc == "A100" {
+        return if is_hm { GpuTier.A100HighMem } else { GpuTier.A100Standard }
+    }
+    if acc == "L4" {
+        return GpuTier.L4
+    }
+    if acc == "T4" {
+        return if is_hm { GpuTier.T4HighMem } else { GpuTier.T4Standard }
+    }
+    GpuTier.Unknown
+}
+
+pub fn parse_tier_token(raw: str) -> GpuTier {
+    let tok = std.text.ascii_upper_str(raw.trim())
+    if tok == "G4" || tok == "G4:STANDARD" {
+        return GpuTier.G4
+    }
+    if tok == "H100" || tok == "H100:STANDARD" {
+        return GpuTier.H100
+    }
+    if tok == "A100" || tok == "A100-HM" || tok == "A100:HM" || tok == "A100:HIGHMEM" || tok == "A100:SHAPE_HIGHMEM" {
+        return GpuTier.A100HighMem
+    }
+    if tok == "A100-STD" || tok == "A100:STD" || tok == "A100:STANDARD" || tok == "A100:SHAPE_STANDARD" {
+        return GpuTier.A100Standard
+    }
+    if tok == "L4" || tok == "L4:STANDARD" {
+        return GpuTier.L4
+    }
+    if tok == "T4" || tok == "T4-HM" || tok == "T4:HM" || tok == "T4:HIGHMEM" || tok == "T4:SHAPE_HIGHMEM" {
+        return GpuTier.T4HighMem
+    }
+    if tok == "T4-STD" || tok == "T4:STD" || tok == "T4:STANDARD" || tok == "T4:SHAPE_STANDARD" {
+        return GpuTier.T4Standard
+    }
+    GpuTier.Unknown
+}
+
+pub fn tier_is_prized(t: GpuTier) -> bool {
+    match t {
+        GpuTier.G4 | GpuTier.H100 | GpuTier.A100HighMem | GpuTier.A100Standard => true,
+        _ => false,
+    }
+}
+
+pub fn tier_is_t4(t: GpuTier) -> bool {
+    match t {
+        GpuTier.T4HighMem | GpuTier.T4Standard => true,
+        _ => false,
+    }
+}
+
+pub fn tier_has_optix(t: GpuTier) -> bool {
+    match t {
+        GpuTier.G4 | GpuTier.L4 | GpuTier.T4HighMem | GpuTier.T4Standard => true,
+        _ => false,
+    }
+}
+
+/// Requirement (8): L4 or higher meets our modeling target; T4 triggers periodic
+/// ladder retries unless `allow_t4_stay` was explicitly specified on the CLI.
+pub fn tier_meets_target(t: GpuTier, allow_t4_stay: bool) -> bool {
+    if tier_rank(t) >= tier_rank(GpuTier.L4) {
+        return true
+    }
+    allow_t4_stay && tier_is_t4(t)
+}
+
+/// Returns whether a runtime at `actual` satisfies a job's `min_tier` constraint.
+/// Accepting `"T4"` admits T4-Standard and above; `"A100"` admits A100-Standard and above.
+pub fn tier_meets_job_min(actual: GpuTier, min_tier_str: str) -> bool {
+    let tok = std.text.ascii_upper_str(min_tier_str.trim())
+    if tok.is_empty() || tok == "ANY" || tok == "T4" {
+        return tier_rank(actual) >= tier_rank(GpuTier.T4Standard)
+    }
+    if tok == "A100" {
+        return tier_rank(actual) >= tier_rank(GpuTier.A100Standard)
+    }
+    let req = parse_tier_token(tok)
+    if req == GpuTier.Unknown {
+        return false
+    }
+    tier_rank(actual) >= tier_rank(req)
+}
+
+pub fn rung_for_tier(t: GpuTier) -> LadderRung {
+    match t {
+        GpuTier.G4 => LadderRung {
+            label: "G4",
+            accelerator: "G4",
+            shape: "SHAPE_STANDARD",
+            variant: "VARIANT_GPU",
+            vram_label: "96 GB GDDR7",
+            arch_label: "RTX PRO 6000 Blackwell (188 RT cores, OptiX, 4x NVENC)",
+            burn_cu_hr: "8.7-12.4",
+            has_optix: true,
+            rank: 60i64,
+        },
+        GpuTier.H100 => LadderRung {
+            label: "H100",
+            accelerator: "H100",
+            shape: "SHAPE_STANDARD",
+            variant: "VARIANT_GPU",
+            vram_label: "80 GB HBM3",
+            arch_label: "Hopper H100 (CC 9.0, peak CUDA/AI)",
+            burn_cu_hr: "18.0-22.0",
+            has_optix: false,
+            rank: 55i64,
+        },
+        GpuTier.A100HighMem => LadderRung {
+            label: "A100:HIGHMEM",
+            accelerator: "A100",
+            shape: "SHAPE_HIGHMEM",
+            variant: "VARIANT_GPU",
+            vram_label: "80 GB HBM2e",
+            arch_label: "Ampere A100 High-RAM (CC 8.0)",
+            burn_cu_hr: "5.3-8.9",
+            has_optix: false,
+            rank: 50i64,
+        },
+        GpuTier.A100Standard => LadderRung {
+            label: "A100:STANDARD",
+            accelerator: "A100",
+            shape: "SHAPE_STANDARD",
+            variant: "VARIANT_GPU",
+            vram_label: "40 GB HBM2e",
+            arch_label: "Ampere A100 Standard (CC 8.0)",
+            burn_cu_hr: "5.3-8.9",
+            has_optix: false,
+            rank: 45i64,
+        },
+        GpuTier.L4 => LadderRung {
+            label: "L4",
+            accelerator: "L4",
+            shape: "SHAPE_STANDARD",
+            variant: "VARIANT_GPU",
+            vram_label: "24 GB GDDR6",
+            arch_label: "Ada Lovelace L4 (58 RT cores, OptiX, 12 vCPU, 53 GiB RAM)",
+            burn_cu_hr: "1.54-2.73",
+            has_optix: true,
+            rank: 40i64,
+        },
+        GpuTier.T4HighMem => LadderRung {
+            label: "T4:HIGHMEM",
+            accelerator: "T4",
+            shape: "SHAPE_HIGHMEM",
+            variant: "VARIANT_GPU",
+            vram_label: "16 GB GDDR6",
+            arch_label: "Turing Tesla T4 High-RAM (CC 7.5, RT cores)",
+            burn_cu_hr: "1.07-1.40",
+            has_optix: true,
+            rank: 20i64,
+        },
+        GpuTier.T4Standard => LadderRung {
+            label: "T4:STANDARD",
+            accelerator: "T4",
+            shape: "SHAPE_STANDARD",
+            variant: "VARIANT_GPU",
+            vram_label: "16 GB GDDR6",
+            arch_label: "Turing Tesla T4 Standard (CC 7.5, RT cores)",
+            burn_cu_hr: "1.07-1.40",
+            has_optix: true,
+            rank: 10i64,
+        },
+        GpuTier.Unknown => LadderRung {
+            label: "UNKNOWN",
+            accelerator: "NONE",
+            shape: "SHAPE_STANDARD",
+            variant: "VARIANT_CPU",
+            vram_label: "0 GB",
+            arch_label: "Unknown",
+            burn_cu_hr: "0",
+            has_optix: false,
+            rank: 0i64,
+        },
+    }
+}
+
+pub struct LadderError {
+    pub msg: str
+}
+
+/// Resolve profile (`modeling`, `compute`, `optix`, `workhorse`) or custom CSV ladder,
+/// enforcing `T4` as the absolute lowest tier (never CPU) and optional `min_tier` filter.
+pub fn resolve_ladder(profile: str, custom_csv: str, min_tier_str: str) -> Vec<LadderRung> fails { LadderError } {
+    let raw_tiers: Vec<GpuTier> = []
+    if !custom_csv.trim().is_empty() {
+        let parts = custom_csv.split(",")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let tok = parts[i].trim()
+            if !tok.is_empty() {
+                let parsed = parse_tier_token(tok)
+                if parsed == GpuTier.Unknown {
+                    fail LadderError { msg: "unknown GPU tier in ladder: ${tok} (supported: G4, H100, A100:HIGHMEM, A100:STANDARD, L4, T4:HIGHMEM, T4:STANDARD)" }
+                }
+                raw_tiers.push(parsed)
+            }
+            i = i + 1u64
+        }
+    } else {
+        let prof = std.text.ascii_lower_str(profile.trim())
+        if prof == "" || prof == "modeling" {
+            raw_tiers.push(GpuTier.G4)
+            raw_tiers.push(GpuTier.H100)
+            raw_tiers.push(GpuTier.A100HighMem)
+            raw_tiers.push(GpuTier.A100Standard)
+            raw_tiers.push(GpuTier.L4)
+            raw_tiers.push(GpuTier.T4HighMem)
+        } else if prof == "compute" {
+            raw_tiers.push(GpuTier.H100)
+            raw_tiers.push(GpuTier.G4)
+            raw_tiers.push(GpuTier.A100HighMem)
+            raw_tiers.push(GpuTier.A100Standard)
+            raw_tiers.push(GpuTier.L4)
+            raw_tiers.push(GpuTier.T4HighMem)
+        } else if prof == "optix" {
+            raw_tiers.push(GpuTier.G4)
+            raw_tiers.push(GpuTier.L4)
+            raw_tiers.push(GpuTier.H100)
+            raw_tiers.push(GpuTier.A100HighMem)
+            raw_tiers.push(GpuTier.T4HighMem)
+        } else if prof == "workhorse" {
+            raw_tiers.push(GpuTier.L4)
+            raw_tiers.push(GpuTier.T4HighMem)
+            raw_tiers.push(GpuTier.T4Standard)
+        } else {
+            fail LadderError { msg: "unknown profile: ${profile} (valid: modeling, compute, optix, workhorse)" }
+        }
+    }
+
+    let floor_rank: i64 = if min_tier_str.trim().is_empty() {
+        tier_rank(GpuTier.T4Standard)
+    } else {
+        let m = std.text.ascii_upper_str(min_tier_str.trim())
+        if m == "T4" {
+            tier_rank(GpuTier.T4Standard)
+        } else if m == "A100" {
+            tier_rank(GpuTier.A100Standard)
+        } else {
+            let parsed_min = parse_tier_token(m)
+            if parsed_min == GpuTier.Unknown {
+                fail LadderError { msg: "unknown min-tier: ${min_tier_str}" }
+            }
+            tier_rank(parsed_min)
+        }
+    }
+
+    let seen: Vec<GpuTier> = []
+    let out: Vec<LadderRung> = []
+    let j: u64 = 0u64
+    while j < raw_tiers.len() {
+        let t = raw_tiers[j]
+        if tier_rank(t) >= floor_rank && !seen.contains(t) {
+            seen.push(t)
+            out.push(rung_for_tier(t))
+        }
+        j = j + 1u64
+    }
+    if out.is_empty() {
+        fail LadderError { msg: "resolved GPU ladder is empty after applying min-tier=${min_tier_str}" }
+    }
+    out
+}
+
+/// Rungs strictly above `T4` used when retrying the ladder off a temporary `T4`.
+pub fn upgrade_rungs_above_t4(profile: str, custom_csv: str) -> Vec<LadderRung> fails { LadderError } {
+    resolve_ladder(profile, custom_csv, "L4")?
+}
+
+/// Classify a Colab Public API runtime-creation error into a safe ladder directive.
+pub fn classify_api_error(status_code: i64, reason: str, message: str) -> ApiDirective {
+    let r = std.text.ascii_upper_str(reason.trim())
+    let m = std.text.ascii_lower_str(message)
+    if r == "TOO_MANY_ACTIVE_RUNTIMES" || r == "FAILED_PRECONDITION" || status_code == 412i64 || m.contains("too many") {
+        return ApiDirective.AlreadyActive
+    }
+    if r == "RATE_LIMIT_EXCEEDED" || r == "QUOTA_EXCEEDED" || status_code == 429i64 || m.contains("quota") {
+        return ApiDirective.RateLimited
+    }
+    if r == "SERVICE_DISABLED" || r == "USER_PROJECT_DENIED" || r == "PERMISSION_DENIED" || r == "UNAUTHENTICATED" || status_code == 401i64 || status_code == 403i64 {
+        return ApiDirective.FatalAuth
+    }
+    if r == "NO_RUNTIMES" || r == "RESOURCE_EXHAUSTED" || r == "DEADLINE_EXCEEDED" || r == "UNAVAILABLE" || r == "GRPC_8" || r == "GRPC_4" || r == "GRPC_14" || m.contains("no_runtimes") || m.contains("resource_exhausted") || m.contains("not available") || m.contains("deadline exceeded") {
+        return ApiDirective.StepDown
+    }
+    ApiDirective.Unknown
+}

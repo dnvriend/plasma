@@ -1,0 +1,4 @@
+title = "Plasma gitleaks config"
+
+[extend]
+useDefault = true

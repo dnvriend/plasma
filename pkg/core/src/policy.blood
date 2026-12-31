@@ -1,0 +1,351 @@
+/// Pure policy guards, quota calculations, secret redaction, and remote Python cell templates.
+namespace plasma_core
+
+pub struct PolicyError {
+    pub msg: str
+}
+
+@derive(std.Json, Eq)
+pub struct QuotaSummary {
+    pub used_1m: u64
+    pub limit_1m: u64
+    pub used_4h: u64
+    pub limit_4h: u64
+    pub remaining_4h: u64
+    pub used_24h: u64
+    pub limit_24h: u64
+    pub remaining_24h: u64
+    pub wait_1m_s: i64
+    pub can_try_upgrade: bool
+}
+
+/// Strictly enforce `colab-staging/` isolation and block path traversal outside the staging prefix.
+/// Empty string is allowed (meaning job does not declare a GCS prefix).
+pub fn validate_gcs_prefix(raw: str) -> str fails { PolicyError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.starts_with("gs://") || trimmed.starts_with("/") {
+        fail PolicyError { msg: "GCS prefix must be bucket-relative without gs:// or leading '/': ${trimmed}" }
+    }
+    if trimmed.contains("\\") || trimmed.contains("..") {
+        fail PolicyError { msg: "path traversal or backslash forbidden in GCS prefix: ${trimmed}" }
+    }
+    if !trimmed.starts_with(ALLOWED_GCS_PREFIX) {
+        fail PolicyError { msg: "SAFETY GUARD: GCS prefix must reside under '${ALLOWED_GCS_PREFIX}' (got '${trimmed}')" }
+    }
+    trimmed.clone()
+}
+
+/// Compute rolling 1-minute, 4-hour, and 24-hour `create_runtime_requests` usage.
+pub fn compute_quota_summary(event_ts_s: [i64], now_s: i64) -> QuotaSummary {
+    let used_1m: u64 = 0u64
+    let used_4h: u64 = 0u64
+    let used_24h: u64 = 0u64
+    let oldest_1m: i64 = now_s
+    let has_oldest_1m = false
+
+    let i: u64 = 0u64
+    while i < event_ts_s.len() {
+        let ts = event_ts_s[i]
+        let age = now_s - ts
+        if age >= 0i64 && age < 86_400i64 {
+            used_24h = used_24h + 1u64
+            if age < 14_400i64 {
+                used_4h = used_4h + 1u64
+            }
+            if age < QUOTA_PER_MIN_COOLDOWN_S {
+                used_1m = used_1m + 1u64
+                if !has_oldest_1m || ts < oldest_1m {
+                    oldest_1m = ts
+                    has_oldest_1m = true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let rem_4h = if used_4h >= QUOTA_CREATE_PER_4H { 0u64 } else { QUOTA_CREATE_PER_4H - used_4h }
+    let rem_24h = if used_24h >= QUOTA_CREATE_PER_DAY { 0u64 } else { QUOTA_CREATE_PER_DAY - used_24h }
+    let wait_1m = if used_1m >= QUOTA_CREATE_PER_MIN && has_oldest_1m {
+        let w = (oldest_1m + QUOTA_PER_MIN_COOLDOWN_S) - now_s
+        if w > 0i64 { w } else { 0i64 }
+    } else {
+        0i64
+    }
+    let can_upgrade = rem_4h >= 2u64 && rem_24h >= 2u64
+    QuotaSummary {
+        used_1m: used_1m,
+        limit_1m: QUOTA_CREATE_PER_MIN,
+        used_4h: used_4h,
+        limit_4h: QUOTA_CREATE_PER_4H,
+        remaining_4h: rem_4h,
+        used_24h: used_24h,
+        limit_24h: QUOTA_CREATE_PER_DAY,
+        remaining_24h: rem_24h,
+        wait_1m_s: wait_1m,
+        can_try_upgrade: can_upgrade,
+    }
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '-' || b == '+' || b == '/' || b == '='
+}
+
+priv fn redact_prefix_value(input: str, needle: str, replacement: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let n = input.len()
+    let klen = needle.len()
+    while pos < n {
+        let found = try input.find_from(needle, pos)
+        match found {
+            .Ok(idx) => {
+                out.push_str(input[pos..idx])
+                out.push_str(replacement)
+                let end = idx + klen
+                while end < n && is_token_byte(input.byte(end)) {
+                    end = end + 1u64
+                }
+                pos = end
+            }
+            .Err(_) => {
+                out.push_str(input[pos..n])
+                pos = n
+            }
+        }
+    }
+    out.to_str() ?? input.clone()
+}
+
+/// Mask OAuth tokens (`ya29.*`), Bearer headers, and secret env assignments before persisting logs.
+pub fn redact_secrets(text: str) -> str {
+    let s1 = redact_prefix_value(text, "ya29.", "ya29.<REDACTED>")
+    let s2 = redact_prefix_value(s1, "Bearer ", "Bearer <REDACTED>")
+    let s3 = redact_prefix_value(s2, "GCS_ACCESS_TOKEN=", "GCS_ACCESS_TOKEN=<REDACTED>")
+    let s4 = redact_prefix_value(s3, "HF_TOKEN=", "HF_TOKEN=<REDACTED>")
+    redact_prefix_value(s4, "GEMINI_API_KEY=", "GEMINI_API_KEY=<REDACTED>")
+}
+
+/// Cap stored cell log text cleanly to `max_bytes`, keeping head + tail so context never blows up.
+pub fn cap_log_text(text: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || text.len() <= max_bytes {
+        return text.clone()
+    }
+    let half = max_bytes / 2u64
+    if half < 64u64 {
+        let cut = text.floor_char_boundary(max_bytes)
+        return text[0u64..cut].clone()
+    }
+    let head_end = text.floor_char_boundary(half)
+    let tail_start = text.floor_char_boundary(text.len() - half)
+    let omitted = text.len() - (head_end + (text.len() - tail_start))
+    "${text[0u64..head_end]}\n... [truncated ${omitted} bytes; inspect full log file] ...\n${text[tail_start..text.len()]}"
+}
+
+/// Return the last `tail_lines` lines (or all lines when `tail_lines == 0`) with pagination metadata.
+pub struct TailSlice {
+    pub text: str
+    pub total_lines: u64
+    pub shown_lines: u64
+    pub truncated: bool
+}
+
+pub fn slice_log_tail(full_text: str, tail_lines: u64) -> TailSlice {
+    if full_text.is_empty() {
+        return TailSlice { text: "", total_lines: 0u64, shown_lines: 0u64, truncated: false }
+    }
+    let lines = full_text.lines()
+    let total = lines.len()
+    if tail_lines == 0u64 || total <= tail_lines {
+        return TailSlice {
+            text: full_text.clone(),
+            total_lines: total,
+            shown_lines: total,
+            truncated: false,
+        }
+    }
+    let start = total - tail_lines
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < total {
+        if i > start {
+            out.push_byte(10u8)
+        }
+        out.push_str(lines[i])
+        i = i + 1u64
+    }
+    TailSlice {
+        text: out.to_str() ?? "",
+        total_lines: total,
+        shown_lines: tail_lines,
+        truncated: true,
+    }
+}
+
+/// Extract the JSON payload following a structured marker line (e.g. `__PLASMA_PROBE_JSON__:`).
+pub fn extract_marker_json(output: str, marker: str) -> Option<str> {
+    let lines = output.lines()
+    let i: u64 = 0u64
+    let found: Option<str> = .None
+    while i < lines.len() {
+        let line = lines[i]
+        let pos = try line.find(marker)
+        if pos is .Ok(idx) {
+            let start = idx + marker.len()
+            found = .Some(line[start..line.len()].trim().clone())
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+/// Probe cell executed during daemon boot-up (`PROBE_VM` + `WARMUP_ENV`).
+pub const PROBE_CELL_CODE: str = """
+import json, os, platform, shutil, subprocess, time
+os.makedirs('/content/plasma/jobs', exist_ok=True)
+os.makedirs('/content/plasma/cache', exist_ok=True)
+os.chdir('/content/plasma')
+disk = shutil.disk_usage('/content')
+info = {
+    'hostname': platform.node(),
+    'python': platform.python_version(),
+    'cpu_count': int(os.cpu_count() or 0),
+    'ram_gib': round(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / (1024**3), 2),
+    'disk_free_gib': round(disk.free / (1024**3), 2),
+    'gpu_name': '',
+    'vram_total_mib': 0,
+    'vram_used_mib': 0,
+    'gpu_util_pct': 0,
+    'gpu_temp_c': 0,
+    'compute_cap': '',
+    'torch_ver': '',
+    'cuda_ok': False,
+}
+try:
+    out = subprocess.check_output(
+        ['nvidia-smi', '--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,compute_cap', '--format=csv,noheader,nounits'],
+        text=True,
+    ).strip().splitlines()[0]
+    p = [x.strip() for x in out.split(',')]
+    info['gpu_name'] = p[0]
+    info['vram_total_mib'] = int(float(p[1]))
+    info['vram_used_mib'] = int(float(p[2]))
+    info['gpu_util_pct'] = int(float(p[3]))
+    info['gpu_temp_c'] = int(float(p[4]))
+    info['compute_cap'] = p[5]
+except Exception as e:
+    info['gpu_name'] = f'ERR:{e}'
+try:
+    import torch
+    info['torch_ver'] = str(torch.__version__)
+    info['cuda_ok'] = bool(torch.cuda.is_available())
+except Exception:
+    pass
+print('__PLASMA_PROBE_JSON__:' + json.dumps(info))
+"""
+
+/// Lightweight periodic heartbeat cell keeping the GPU VM hot and refreshing telemetry.
+pub const HEARTBEAT_CELL_CODE: str = """
+import json, shutil, subprocess
+disk = shutil.disk_usage('/content')
+out = subprocess.check_output(
+    ['nvidia-smi', '--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'],
+    text=True,
+).strip().splitlines()[0]
+p = [x.strip() for x in out.split(',')]
+print('__PLASMA_HEARTBEAT_JSON__:' + json.dumps({
+    'gpu_name': p[0],
+    'vram_total_mib': int(float(p[1])),
+    'vram_used_mib': int(float(p[2])),
+    'gpu_util_pct': int(float(p[3])),
+    'gpu_temp_c': int(float(p[4])),
+    'disk_free_gib': round(disk.free / (1024**3), 2),
+}))
+"""
+
+/// Wrap a user cell so it runs inside `/content/plasma/jobs/<ticket_key>` with standard Plasma env vars.
+pub fn wrap_user_cell_code(
+    ticket_key: str,
+    cell_index: i64,
+    cell_name: str,
+    user_code: str,
+    gcs_bucket: str,
+    gcs_prefix: str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("import os, sys, warnings\n")
+    b.push_str("warnings.filterwarnings('ignore', message='To exit: use')\n")
+    b.push_str("_plasma_work = ")
+    b.push_str(std.json.encode("/content/plasma/jobs/${ticket_key}"))
+    b.push_str("\n_plasma_cache = '/content/plasma/cache'\n")
+    b.push_str("os.makedirs(_plasma_work, exist_ok=True)\n")
+    b.push_str("os.makedirs(_plasma_cache, exist_ok=True)\n")
+    b.push_str("os.chdir(_plasma_work)\n")
+    b.push_str("os.environ['PLASMA_JOB_ID'] = ")
+    b.push_str(std.json.encode(ticket_key))
+    b.push_str("\nos.environ['PLASMA_CELL_INDEX'] = '")
+    b.push_i64(cell_index)
+    b.push_str("'\nos.environ['PLASMA_CELL_NAME'] = ")
+    b.push_str(std.json.encode(cell_name))
+    b.push_str("\nos.environ['PLASMA_WORK_DIR'] = _plasma_work\n")
+    b.push_str("os.environ['PLASMA_CACHE_DIR'] = _plasma_cache\n")
+    b.push_str("os.environ['PLASMA_GCS_BUCKET'] = ")
+    b.push_str(std.json.encode(gcs_bucket))
+    b.push_str("\nos.environ['PLASMA_GCS_PREFIX'] = ")
+    b.push_str(std.json.encode(gcs_prefix))
+    b.push_str("\n")
+    b.push_str(user_code)
+    b.push_str("\n")
+    b.to_str() ?? user_code.clone()
+}
+
+/// Requirement (13) Invariant: mandatory post-job VM cleanup & hygiene verification cell.
+/// Always runs after user cells (even on failure or cancellation) to remove `/content/plasma/jobs/<ticket_key>`,
+/// reclaim GPU VRAM, and measure post-cleanup VRAM & disk space.
+pub fn build_cleanup_cell_code(ticket_key: str, custom_cleanup: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("import gc, json, os, shutil, subprocess\n")
+    b.push_str("_plasma_work = ")
+    b.push_str(std.json.encode("/content/plasma/jobs/${ticket_key}"))
+    b.push_str("\n_custom_err = ''\n")
+    if !custom_cleanup.trim().is_empty() {
+        b.push_str("try:\n")
+        b.push_str("    exec(")
+        b.push_str(std.json.encode(custom_cleanup))
+        b.push_str(", globals())\n")
+        b.push_str("except Exception as _ce:\n")
+        b.push_str("    _custom_err = str(_ce)\n")
+    }
+    b.push_str("os.chdir('/content/plasma') if os.path.isdir('/content/plasma') else os.chdir('/content')\n")
+    b.push_str("if os.path.exists(_plasma_work):\n")
+    b.push_str("    shutil.rmtree(_plasma_work, ignore_errors=True)\n")
+    b.push_str("os.environ.pop('GCS_ACCESS_TOKEN', None)\n")
+    b.push_str("gc.collect()\n")
+    b.push_str("try:\n")
+    b.push_str("    import torch\n")
+    b.push_str("    if torch.cuda.is_available():\n")
+    b.push_str("        torch.cuda.synchronize()\n")
+    b.push_str("        torch.cuda.empty_cache()\n")
+    b.push_str("        torch.cuda.ipc_collect()\n")
+    b.push_str("except Exception:\n")
+    b.push_str("    pass\n")
+    b.push_str("_vram_used = 0\n")
+    b.push_str("try:\n")
+    b.push_str("    _nv = subprocess.check_output(['nvidia-smi', '--query-gpu=memory.used', '--format=csv,noheader,nounits'], text=True).strip().splitlines()[0]\n")
+    b.push_str("    _vram_used = int(float(_nv.strip()))\n")
+    b.push_str("except Exception:\n")
+    b.push_str("    pass\n")
+    b.push_str("_disk = shutil.disk_usage('/content')\n")
+    b.push_str("_dir_removed = not os.path.exists(_plasma_work)\n")
+    b.push_str("print('__PLASMA_CLEANUP_JSON__:' + json.dumps({\n")
+    b.push_str("    'cleanup_ok': bool(_dir_removed and _custom_err == ''),\n")
+    b.push_str("    'dir_removed': bool(_dir_removed),\n")
+    b.push_str("    'custom_error': _custom_err,\n")
+    b.push_str("    'post_vram_mib': _vram_used,\n")
+    b.push_str("    'post_disk_free_gib': round(_disk.free / (1024**3), 2),\n")
+    b.push_str("}))\n")
+    b.to_str() ?? ""
+}

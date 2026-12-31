@@ -1,0 +1,168 @@
+/// Integration tests for `plasma_cli` SQLite WAL store, cell tickets, cleanup invariants,
+/// tier gating, quota ledger, crash recovery, and disconnect approval latch.
+namespace plasma_cli
+
+test "submit cell ticket appends mandatory cleanup cell and enforces gcs guard" {
+    provide { std.sys.Host } {
+    let store = PlasmaStore.open_memory()?
+    defer PlasmaStore.close(move store)
+
+    let bad = try store.submit_job(SubmitJobInput {
+        title: "Forbidden backup read",
+        submitted_by: "test-agent",
+        external_ticket: "TASK-101",
+        priority: 1i64,
+        min_tier: "L4",
+        needs_optix: true,
+        gcs_bucket: "",
+        gcs_prefix: "backups/restic/",
+        gcs_inputs: [],
+        gcs_outputs: [],
+        cleanup_code: "",
+        cells: [plasma_core.CellSpec { name: "step1", code: "print(1)", timeout_s: 60i64 }],
+    }, 1000i64)
+    assert bad is .Err(_)
+
+    let ok = store.submit_job(SubmitJobInput {
+        title: "OptiX Ship Bake",
+        submitted_by: "ship-agent",
+        external_ticket: "TASK-102",
+        priority: 0i64,
+        min_tier: "L4",
+        needs_optix: true,
+        gcs_bucket: "",
+        gcs_prefix: "colab-staging/ship-optix/akira/",
+        gcs_inputs: ["bundle.tar.gz"],
+        gcs_outputs: ["optix_l4.tar.gz"],
+        cleanup_code: "print('custom cleanup')",
+        cells: [
+            plasma_core.CellSpec { name: "download", code: "print('dl')", timeout_s: 120i64 },
+            plasma_core.CellSpec { name: "bake", code: "print('bake')", timeout_s: 600i64 },
+        ],
+    }, 1000i64)?
+
+    assert ok.ticket_key == "JOB-1"
+    assert ok.cell_count == 3u64
+    assert ok.work_dir == "/content/plasma/jobs/JOB-1"
+
+    let detail = store.get_job_detail("JOB-1")?
+    assert detail.cells.len() == 3u64
+    assert !detail.cells[0].is_cleanup
+    assert !detail.cells[1].is_cleanup
+    assert detail.cells[2].is_cleanup
+    assert detail.cells[2].name == "_plasma_cleanup"
+    }
+}
+
+test "tier and optix gating skips ineligible jobs until matching GPU arrives" {
+    provide { std.sys.Host } {
+    let store = PlasmaStore.open_memory()?
+    defer PlasmaStore.close(move store)
+
+    let _ = store.submit_job(SubmitJobInput {
+        title: "Needs L4 OptiX",
+        submitted_by: "a1",
+        external_ticket: "",
+        priority: 0i64,
+        min_tier: "L4",
+        needs_optix: true,
+        gcs_bucket: "",
+        gcs_prefix: "",
+        gcs_inputs: [],
+        gcs_outputs: [],
+        cleanup_code: "",
+        cells: [plasma_core.CellSpec { name: "main", code: "print('l4')", timeout_s: 60i64 }],
+    }, 1000i64)?
+
+    let _ = store.submit_job(SubmitJobInput {
+        title: "T4 OK job",
+        submitted_by: "a2",
+        external_ticket: "",
+        priority: 2i64,
+        min_tier: "T4",
+        needs_optix: false,
+        gcs_bucket: "",
+        gcs_prefix: "",
+        gcs_inputs: [],
+        gcs_outputs: [],
+        cleanup_code: "",
+        cells: [plasma_core.CellSpec { name: "main", code: "print('t4')", timeout_s: 60i64 }],
+    }, 1001i64)?
+
+    // On T4, JOB-1 (min L4) is skipped and JOB-2 (min T4) is claimed!
+    let c1 = store.claim_next_job(plasma_core.GpuTier.T4HighMem, true, 1005i64)?
+    assert c1 is .Some(_)
+    if c1 is .Some(j) {
+        assert j.ticket_key == "JOB-2"
+    }
+
+    // On H100 (CUDA-only, has_optix=false), JOB-1 (needs_optix=true) is still skipped!
+    let c2 = store.claim_next_job(plasma_core.GpuTier.H100, false, 1006i64)?
+    assert c2 is .None
+
+    // On L4 (has_optix=true), JOB-1 is claimed!
+    let c3 = store.claim_next_job(plasma_core.GpuTier.L4, true, 1007i64)?
+    assert c3 is .Some(_)
+    if c3 is .Some(j) {
+        assert j.ticket_key == "JOB-1"
+    }
+    }
+}
+
+test "secret redaction on cell logs, crash recovery, cancel, and disconnect latch" {
+    provide { std.sys.Host } {
+    let store = PlasmaStore.open_memory()?
+    defer PlasmaStore.close(move store)
+
+    let _ = store.submit_job(SubmitJobInput {
+        title: "Secret log test",
+        submitted_by: "a1",
+        external_ticket: "",
+        priority: 1i64,
+        min_tier: "T4",
+        needs_optix: false,
+        gcs_bucket: "",
+        gcs_prefix: "",
+        gcs_inputs: [],
+        gcs_outputs: [],
+        cleanup_code: "",
+        cells: [plasma_core.CellSpec { name: "c0", code: "print('hi')", timeout_s: 60i64 }],
+    }, 2000i64)?
+
+    let claimed = store.claim_next_job(plasma_core.GpuTier.L4, true, 2001i64)?
+    if claimed is .Some(j) {
+        store.finish_cell(j.cells[0].id, "succeeded", 0i64, 2002i64, 50i64, "token=ya29.supersecret999\nok\n", "")?
+    }
+    let logs = store.get_job_logs("JOB-1", -1i64, 80u64)?
+    assert !logs.text.contains("supersecret999")
+    assert logs.text.contains("<REDACTED>")
+
+    let rec = store.recover_crashed_jobs(2010i64)?
+    assert rec == 1i64
+    let det = store.get_job_detail("JOB-1")?
+    assert det.status == "failed"
+
+    let _ = store.request_upgrade()?
+    let d1 = store.load_daemon()?
+    assert d1.upgrade_requested
+
+    let _ = store.approve_disconnect("user said stop")?
+    let d2 = store.load_daemon()?
+    assert d2.disconnect_approved
+    assert d2.disconnect_reason == "user said stop"
+    }
+}
+
+test "quota ledger persistence in sqlite" {
+    provide { std.sys.Host } {
+    let store = PlasmaStore.open_memory()?
+    defer PlasmaStore.close(move store)
+
+    store.record_quota_event(5000i64, "p1", "G4", "SHAPE_STANDARD", "NO_RUNTIMES")?
+    store.record_quota_event(5010i64, "p1", "H100", "SHAPE_STANDARD", "NO_RUNTIMES")?
+    let q = store.load_quota_summary(5015i64)?
+    assert q.used_1m == 2u64
+    assert q.remaining_4h == 6u64
+    assert q.wait_1m_s == 50i64
+    }
+}

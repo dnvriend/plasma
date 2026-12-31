@@ -1,0 +1,768 @@
+/// Central Plasma GPU Daemon — owns Colab VM lifecycle, boot-up acquisition phase,
+/// T4-to-L4+ upgrade retry loop, keep-hot heartbeats, and cell-based ticket execution.
+namespace plasma_cli
+
+pub struct DaemonOptions {
+    pub db_path: str
+    pub project: str
+    pub profile: str
+    pub custom_ladder: str
+    pub min_tier: str
+    pub allow_t4_stay: bool
+    pub t4_retry_interval_s: i64
+    pub heartbeat_interval_s: i64
+    pub poll_interval_s: i64
+    pub once: bool
+}
+
+pub fn is_pid_alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0i64 {
+        return false
+    }
+    let res = try std.sys.Process.kill(pid.to_u64(), 0i32)
+    res is .Ok(_)
+}
+
+pub fn build_status_report(mut store: PlasmaStore, now_s: i64) -> plasma_core.StatusReport needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let d = store.load_daemon()?
+    let r = store.load_runtime()?
+    let counts = store.queue_counts()?
+    let quota = store.load_quota_summary(now_s)?
+    let alive = is_pid_alive(d.pid)
+    let tier_enum = plasma_core.tier_from_spec(r.accelerator, r.shape)
+    let policy_msg = if r.active && plasma_core.tier_is_t4(tier_enum) && !d.allow_t4_stay {
+        "T4 TEMPORARY FLOOR — auto-retrying L4+ ladder every ${d.t4_retry_interval_s}s when idle; L4+ held greedily until user approval"
+    } else {
+        "GREEDY HOLD — NEVER disconnect L4/A100/H100/G4 without explicit user approval; mandatory VM cleanup after every job"
+    }
+    plasma_core.StatusReport {
+        ok: true,
+        daemon: plasma_core.DaemonView {
+            alive: alive,
+            pid: d.pid,
+            phase: if alive || d.phase == "OFFLINE" || d.phase == "STOPPED" { d.phase } else { "STALE(${d.phase})" },
+            status_msg: d.status_msg,
+            profile: d.profile,
+            min_tier: d.min_tier,
+            allow_t4_stay: d.allow_t4_stay,
+            t4_retry_interval_s: d.t4_retry_interval_s,
+            heartbeat_interval_s: d.heartbeat_interval_s,
+            started_at_s: d.started_at_s,
+            last_tick_at_s: d.last_tick_at_s,
+            upgrade_requested: d.upgrade_requested,
+            disconnect_approved: d.disconnect_approved,
+        },
+        runtime: plasma_core.RuntimeView {
+            active: r.active,
+            runtime_id: r.runtime_id,
+            runtime_name: r.runtime_name,
+            endpoint: r.endpoint,
+            proxy_url: r.proxy_url,
+            project: r.project,
+            tier: r.tier,
+            accelerator: r.accelerator,
+            shape: r.shape,
+            prized: plasma_core.tier_is_prized(tier_enum),
+            has_optix: r.has_optix,
+            gpu_name: r.gpu_name,
+            vram_total_mib: r.vram_total_mib,
+            vram_used_mib: r.vram_used_mib,
+            gpu_util_pct: r.gpu_util_pct,
+            gpu_temp_c: r.gpu_temp_c,
+            compute_cap: r.compute_cap,
+            cpu_count: r.cpu_count,
+            ram_gib: r.ram_gib,
+            disk_free_gib: r.disk_free_gib,
+            python_ver: r.python_ver,
+            torch_ver: r.torch_ver,
+            cuda_ok: r.cuda_ok,
+            cu_balance: r.cu_balance,
+            burn_rate_hr: r.burn_rate_hr,
+            token_expires_at: r.token_expires_at,
+            acquired_at_s: r.acquired_at_s,
+            last_heartbeat_s: r.last_heartbeat_s,
+            active_job_key: r.active_job_key,
+            active_cell_index: r.active_cell_index,
+        },
+        queue: counts,
+        quota: quota,
+        policy: policy_msg,
+    }
+}
+
+priv fn log_stderr(msg: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let _ = try std.sys.Stdio.write_err_bytes("[plasma ${ts}] ${msg}\n")
+}
+
+priv fn runtime_from_remote(
+    rt: RemoteRuntimeInfo,
+    project: str,
+    endpoint: str,
+    prev: RuntimeRecord,
+    now_s: i64,
+) -> RuntimeRecord {
+    let tier = plasma_core.tier_from_spec(rt.accelerator, rt.shape)
+    let same_rt = prev.active && prev.runtime_name == rt.runtime_name
+    RuntimeRecord {
+        active: true,
+        runtime_id: rt.runtime_id.clone(),
+        runtime_name: rt.runtime_name.clone(),
+        endpoint: if !endpoint.is_empty() { endpoint.clone() } else { rt.endpoint.clone() },
+        proxy_url: rt.proxy_url.clone(),
+        token: rt.token.clone(),
+        token_expires_at: rt.token_expires_at.clone(),
+        project: project.clone(),
+        tier: plasma_core.tier_label(tier),
+        accelerator: rt.accelerator.clone(),
+        shape: rt.shape.clone(),
+        gpu_name: if same_rt { prev.gpu_name.clone() } else { "" },
+        vram_total_mib: if same_rt { prev.vram_total_mib } else { 0i64 },
+        vram_used_mib: if same_rt { prev.vram_used_mib } else { 0i64 },
+        gpu_util_pct: if same_rt { prev.gpu_util_pct } else { 0i64 },
+        gpu_temp_c: if same_rt { prev.gpu_temp_c } else { 0i64 },
+        compute_cap: if same_rt { prev.compute_cap.clone() } else { "" },
+        has_optix: plasma_core.tier_has_optix(tier),
+        cpu_count: if same_rt { prev.cpu_count } else { 0i64 },
+        ram_gib: if same_rt { prev.ram_gib } else { 0.0 },
+        disk_free_gib: if same_rt { prev.disk_free_gib } else { 0.0 },
+        python_ver: if same_rt { prev.python_ver.clone() } else { "" },
+        torch_ver: if same_rt { prev.torch_ver.clone() } else { "" },
+        cuda_ok: if same_rt { prev.cuda_ok } else { false },
+        cu_balance: if same_rt { prev.cu_balance } else { 0.0 },
+        burn_rate_hr: if same_rt { prev.burn_rate_hr } else { 0.0 },
+        acquired_at_s: if same_rt && prev.acquired_at_s > 0i64 { prev.acquired_at_s } else { now_s },
+        last_heartbeat_s: if same_rt { prev.last_heartbeat_s } else { 0i64 },
+        active_job_key: "",
+        active_cell_index: -1i64,
+    }
+}
+
+priv fn refresh_ccu_and_save(
+    mut store: PlasmaStore,
+    tools: ToolPaths,
+    state_dir: str,
+    mut rec: RuntimeRecord,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let ccu_res = try get_ccu_snapshot(tools, state_dir)
+    if ccu_res is .Ok(ccu) {
+        rec.cu_balance = ccu.current_balance
+        rec.burn_rate_hr = ccu.burn_rate_hr
+    }
+    rec.last_heartbeat_s = now_unix_s()
+    store.save_runtime(rec)?
+}
+
+priv fn probe_and_persist_runtime(
+    mut store: PlasmaStore,
+    tools: ToolPaths,
+    state_dir: str,
+    colab_cfg: str,
+    project: str,
+    remote: RemoteRuntimeInfo,
+) -> RuntimeRecord needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let now_s = now_unix_s()
+    store.update_daemon_phase("PROBE_VM", "probing ${remote.accelerator} (${remote.runtime_id})", now_s)?
+    let ep = find_tunnel_endpoint(tools, state_dir, remote.proxy_url)
+    let prev = store.load_runtime()?
+    let rec = runtime_from_remote(remote, project, ep, prev, now_s)
+    sync_colab_session_file(colab_cfg, remote)?
+
+    let out = exec_remote_cell(tools, state_dir, colab_cfg, rec.runtime_id, plasma_core.PROBE_CELL_CODE, "", 120i64)?
+    if parse_probe_telemetry(out.stdout) is .Some(p) {
+        rec.gpu_name = p.gpu_name
+        rec.vram_total_mib = p.vram_total_mib
+        rec.vram_used_mib = p.vram_used_mib
+        rec.gpu_util_pct = p.gpu_util_pct
+        rec.gpu_temp_c = p.gpu_temp_c
+        rec.compute_cap = p.compute_cap
+        rec.cpu_count = p.cpu_count
+        rec.ram_gib = p.ram_gib
+        rec.disk_free_gib = p.disk_free_gib
+        rec.python_ver = p.python_ver
+        rec.torch_ver = p.torch_ver
+        rec.cuda_ok = p.cuda_ok
+    }
+    refresh_ccu_and_save(mut store, tools, state_dir, mut rec)?
+    log_stderr("probed ${rec.tier} (${rec.gpu_name}, ${rec.vram_total_mib} MiB VRAM, ${rec.disk_free_gib} GiB free, ${rec.burn_rate_hr} CU/hr)")
+    rec
+}
+
+priv fn spec_is_eligible(eligible: [(str, str)], acc: str, shape: str) -> bool {
+    let i: u64 = 0u64
+    while i < eligible.len() {
+        let (a, s) = eligible[i]
+        if a == acc && s == shape {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Walk the greedy ladder (`rungs`), pacing against the 2/min create quota, returning the first acquired runtime.
+priv fn walk_ladder_acquire(
+    mut store: PlasmaStore,
+    tools: ToolPaths,
+    state_dir: str,
+    project: str,
+    rungs: [plasma_core.LadderRung],
+) -> Option<RemoteRuntimeInfo> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let eligible = list_eligible_specs(tools, state_dir, project)?
+    let i: u64 = 0u64
+    while i < rungs.len() {
+        let rung = rungs[i]
+        if !spec_is_eligible(eligible.view_of(), rung.accelerator, rung.shape) {
+            i = i + 1u64
+            continue
+        }
+        let now_s = now_unix_s()
+        let q = store.load_quota_summary(now_s)?
+        if q.remaining_4h == 0u64 || q.remaining_24h == 0u64 {
+            log_stderr("create_runtime_requests budget exhausted (4h rem=${q.remaining_4h}, 24h rem=${q.remaining_24h}); pausing acquire")
+            return .None
+        }
+        if q.wait_1m_s >= 1i64 {
+            store.update_daemon_phase("ACQUIRING", "quota pacing ${q.wait_1m_s}s before trying ${rung.label}", now_s)?
+            log_stderr("respecting 2/min create_runtime_requests limit: sleeping ${q.wait_1m_s}s before ${rung.label}")
+            std.sys.Clock.sleep(std.time.Duration { ns: q.wait_1m_s * 1_000_000_000i64 })
+        }
+
+        let rid = "plasma-${std.text.ascii_lower_str(rung.accelerator)}-${random_hex(4u64)}"
+        let post_ts = now_unix_s()
+        store.update_daemon_phase("ACQUIRING", "trying ${rung.label} (${rung.vram_label}) -> ${rid}", post_ts)?
+        log_stderr("trying [${i + 1u64}/${rungs.len()}] ${rung.label} (${rid})...")
+
+        let res = try create_public_runtime(tools, state_dir, project, rid, rung, 300i64)
+        match res {
+            .Ok(rt) => {
+                store.record_quota_event(post_ts, project, rung.accelerator, rung.shape, "OK")?
+                log_stderr("acquired ${rung.label} (${rt.runtime_name})")
+                return .Some(rt)
+            }
+            .Err(api_err) => {
+                let dir = plasma_core.classify_api_error(api_err.status_code, api_err.reason, api_err.msg)
+                store.record_quota_event(post_ts, project, rung.accelerator, rung.shape, "${api_err.reason}")?
+                log_stderr("${rung.label} unavailable (${api_err.reason}): ${api_err.msg}")
+                match dir {
+                    plasma_core.ApiDirective.StepDown => {}
+                    plasma_core.ApiDirective.AlreadyActive => {
+                        let live = list_public_runtimes(tools, state_dir, project)?
+                        if !live.is_empty() {
+                            log_stderr("found already-active runtime ${live[0].runtime_name}; adopting")
+                            return .Some(get_public_runtime(tools, state_dir, project, live[0].runtime_name)?)
+                        }
+                        return .None
+                    }
+                    plasma_core.ApiDirective.RateLimited => {
+                        log_stderr("hit 429 RATE_LIMIT_EXCEEDED; stopping ladder pass cleanly")
+                        return .None
+                    }
+                    plasma_core.ApiDirective.FatalAuth => {
+                        fail CliError { msg: "fatal auth/project error (${api_err.reason}): ${api_err.msg}" }
+                    }
+                    plasma_core.ApiDirective.Unknown => {
+                        log_stderr("unexpected API error (${api_err.reason}); stopping ladder pass conservatively")
+                        return .None
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Requirement (9): Boot-up acquisition sequence (`PREFLIGHT` -> `ADOPT_OR_ACQUIRE` -> `PROBE_VM` -> `READY_*`).
+priv fn boot_acquire_phase(
+    mut store: PlasmaStore,
+    tools: ToolPaths,
+    state_dir: str,
+    colab_cfg: str,
+    project: str,
+    opts: DaemonOptions,
+) -> Option<RuntimeRecord> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    store.update_daemon_phase("ADOPT_OR_ACQUIRE", "checking existing live Colab runtimes", now_unix_s())?
+    let existing = list_public_runtimes(tools, state_dir, project)?
+    let remote_opt: Option<RemoteRuntimeInfo> = if !existing.is_empty() {
+        log_stderr("adopting live Colab runtime ${existing[0].runtime_name} (${existing[0].accelerator}) — 0 create quota spent")
+        .Some(get_public_runtime(tools, state_dir, project, existing[0].runtime_name)?)
+    } else {
+        let rungs = try {
+            plasma_core.resolve_ladder(opts.profile, opts.custom_ladder, opts.min_tier)?
+        } catch {
+            e => fail CliError { msg: e.msg }
+        }
+        walk_ladder_acquire(mut store, tools, state_dir, project, rungs.view_of())?
+    }
+
+    match remote_opt {
+        .Some(rt) => {
+            let rec = probe_and_persist_runtime(mut store, tools, state_dir, colab_cfg, project, rt)?
+            let t = plasma_core.tier_from_spec(rec.accelerator, rec.shape)
+            let phase = if plasma_core.tier_meets_target(t, opts.allow_t4_stay) {
+                "READY_HOT"
+            } else {
+                "READY_T4_RETRYING"
+            }
+            store.update_daemon_phase(phase, "holding ${rec.tier} (${rec.gpu_name})", now_unix_s())?
+            .Some(rec)
+        }
+        .None => {
+            store.save_runtime(empty_runtime_record())?
+            store.update_daemon_phase("NO_GPU", "no GPU acquired on ladder; will retry when quota allows", now_unix_s())?
+            .None
+        }
+    }
+}
+
+priv fn refresh_and_heartbeat(
+    mut store: PlasmaStore,
+    tools: ToolPaths,
+    state_dir: str,
+    colab_cfg: str,
+    project: str,
+    move rec: RuntimeRecord,
+) -> Option<RuntimeRecord> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let rt_res = try get_public_runtime(tools, state_dir, project, rec.runtime_name)
+    let fresh = match rt_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            log_stderr("runtime ${rec.runtime_name} disappeared (${e.msg}); clearing runtime_state")
+            store.save_runtime(empty_runtime_record())?
+            return .None
+        }
+    }
+    sync_colab_session_file(colab_cfg, fresh.clone())?
+    rec.token = fresh.token
+    rec.token_expires_at = fresh.token_expires_at
+    rec.proxy_url = fresh.proxy_url
+
+    let out = try exec_remote_cell(tools, state_dir, colab_cfg, rec.runtime_id, plasma_core.HEARTBEAT_CELL_CODE, "", 90i64)
+    if out is .Ok(o) {
+        if parse_heartbeat_telemetry(o.stdout) is .Some(hb) {
+            rec.gpu_name = hb.gpu_name
+            rec.vram_total_mib = hb.vram_total_mib
+            rec.vram_used_mib = hb.vram_used_mib
+            rec.gpu_util_pct = hb.gpu_util_pct
+            rec.gpu_temp_c = hb.gpu_temp_c
+            rec.disk_free_gib = hb.disk_free_gib
+        }
+    }
+    refresh_ccu_and_save(mut store, tools, state_dir, mut rec)?
+    log_stderr("heartbeat HOT ${rec.tier}: VRAM ${rec.vram_used_mib}/${rec.vram_total_mib} MiB, util=${rec.gpu_util_pct}%, temp=${rec.gpu_temp_c}C, disk=${rec.disk_free_gib} GiB")
+    .Some(rec)
+}
+
+/// Requirement (8): When stuck on temporary T4 (and `--allow-t4-stay` is false),
+/// periodically retry the L4+ ladder when idle (respecting 4h/24h quota reserve).
+priv fn maybe_upgrade_from_t4(
+    mut store: PlasmaStore,
+    tools: ToolPaths,
+    state_dir: str,
+    colab_cfg: str,
+    project: str,
+    opts: DaemonOptions,
+    move rec: RuntimeRecord,
+) -> Option<RuntimeRecord> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let tier = plasma_core.tier_from_spec(rec.accelerator, rec.shape)
+    if !plasma_core.tier_is_t4(tier) || opts.allow_t4_stay {
+        return .Some(rec)
+    }
+    let d = store.load_daemon()?
+    let now_s = now_unix_s()
+    let since_last = now_s - d.last_upgrade_attempt_s
+    let due = d.upgrade_requested || (since_last >= opts.t4_retry_interval_s)
+    if !due {
+        return .Some(rec)
+    }
+    let q = store.load_quota_summary(now_s)?
+    if !q.can_try_upgrade {
+        log_stderr("skipping T4 upgrade retry: keeping create quota reserve (rem_4h=${q.remaining_4h}, rem_24h=${q.remaining_24h})")
+        let upd = d
+        upd.upgrade_requested = false
+        upd.last_upgrade_attempt_s = now_s
+        store.save_daemon(upd)?
+        return .Some(rec)
+    }
+
+    log_stderr("retrying upper ladder (G4 -> H100 -> A100 -> L4) from temporary T4 (${rec.runtime_name})...")
+    let upd = d
+    upd.phase = "UPGRADING_FROM_T4"
+    upd.status_msg = "releasing temporary T4 and retrying L4+ ladder"
+    upd.upgrade_requested = false
+    upd.last_upgrade_attempt_s = now_s
+    upd.last_tick_at_s = now_s
+    store.save_daemon(upd)?
+
+    let _ = try delete_public_runtime(tools, state_dir, project, rec.runtime_name)
+    store.save_runtime(empty_runtime_record())?
+
+    let upper_rungs = try {
+        plasma_core.upgrade_rungs_above_t4(opts.profile, opts.custom_ladder)?
+    } catch {
+        e => fail CliError { msg: e.msg }
+    }
+    let got_rt = walk_ladder_acquire(mut store, tools, state_dir, project, upper_rungs.view_of())?
+    let final_rt: Option<RemoteRuntimeInfo> = match got_rt {
+        .Some(rt) => .Some(rt),
+        .None => {
+            if std.text.ascii_upper_str(opts.min_tier.trim()) == "T4" || opts.min_tier.trim().is_empty() {
+                let t4_fallback: Vec<plasma_core.LadderRung> = [plasma_core.rung_for_tier(plasma_core.GpuTier.T4HighMem)]
+                walk_ladder_acquire(mut store, tools, state_dir, project, t4_fallback.view_of())?
+            } else {
+                .None
+            }
+        }
+    }
+    match final_rt {
+        .Some(rt) => {
+            let next_rec = probe_and_persist_runtime(mut store, tools, state_dir, colab_cfg, project, rt)?
+            let nt = plasma_core.tier_from_spec(next_rec.accelerator, next_rec.shape)
+            let ph = if plasma_core.tier_meets_target(nt, opts.allow_t4_stay) { "READY_HOT" } else { "READY_T4_RETRYING" }
+            store.update_daemon_phase(ph, "upgrade pass landed on ${next_rec.tier}", now_unix_s())?
+            .Some(next_rec)
+        }
+        .None => {
+            store.update_daemon_phase("NO_GPU", "upgrade pass exhausted ladder; waiting to retry", now_unix_s())?
+            .None
+        }
+    }
+}
+
+/// Execute all cells of a claimed ticket, ALWAYS running the mandatory final VM cleanup cell
+/// (Requirement 13) and auto-restarting the remote kernel if VRAM leaks beyond threshold.
+priv fn execute_claimed_job(
+    mut store: PlasmaStore,
+    tools: ToolPaths,
+    state_dir: str,
+    colab_cfg: str,
+    logs_dir: str,
+    project: str,
+    job: ClaimedJob,
+    move rec: RuntimeRecord,
+) -> RuntimeRecord needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    log_stderr("starting ${job.ticket_key} (${job.title}) on ${rec.tier} (${job.cells.len()} cells incl. cleanup)")
+    store.update_daemon_phase("BUSY", "running ${job.ticket_key}: ${job.title}", now_unix_s())?
+
+    // Refresh proxy token if close to expiry before starting the job.
+    if token_needs_refresh(rec.token_expires_at, now_unix_s()) {
+        let rt_res = try get_public_runtime(tools, state_dir, project, rec.runtime_name)
+        if rt_res is .Ok(fresh) {
+            let _ = try sync_colab_session_file(colab_cfg, fresh.clone())
+            rec.token = fresh.token
+            rec.token_expires_at = fresh.token_expires_at
+            let _ = try store.save_runtime(rec.clone())
+        }
+    }
+
+    let gcs_tok_opt: Option<str> = try mint_gcs_token(tools)
+    let gcs_tok = gcs_tok_opt ?? ""
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_str("# Plasma Ticket ${job.ticket_key}: ${job.title}\n")
+    transcript.push_str("# GPU: ${rec.tier} (${rec.gpu_name}) | Runtime: ${rec.runtime_name}\n\n")
+
+    let user_failed = false
+    let was_cancelled = false
+    let final_rc: i64 = 0i64
+    let err_summary: str = ""
+    let cleanup_ok = false
+    let post_vram: i64 = rec.vram_used_mib
+    let post_disk: f64 = rec.disk_free_gib
+
+    let i: u64 = 0u64
+    while i < job.cells.len() {
+        let cell = job.cells[i]
+        if !cell.is_cleanup && (user_failed || was_cancelled) {
+            store.finish_cell(cell.id, "skipped", -1i64, now_unix_s(), 0i64, "", "")?
+            i = i + 1u64
+            continue
+        }
+        if !cell.is_cleanup && store.is_job_cancel_requested(job.id)? {
+            was_cancelled = true
+            err_summary = "cancelled by agent/user"
+            store.finish_cell(cell.id, "skipped", -1i64, now_unix_s(), 0i64, "", "")?
+            i = i + 1u64
+            continue
+        }
+
+        store.set_active_job_marker(job.ticket_key, cell.cell_index)?
+        store.mark_cell_running(cell.id, now_unix_s())?
+
+        let code_to_run = if cell.is_cleanup {
+            cell.code.clone()
+        } else {
+            plasma_core.wrap_user_cell_code(
+                job.ticket_key,
+                cell.cell_index,
+                cell.name,
+                cell.code,
+                job.gcs_bucket,
+                job.gcs_prefix,
+            )
+        }
+        let exec_res = if cell.is_cleanup {
+            try exec_remote_cell(tools, state_dir, colab_cfg, rec.runtime_id, code_to_run, "", cell.timeout_s)
+        } else {
+            try exec_remote_cell(tools, state_dir, colab_cfg, rec.runtime_id, code_to_run, gcs_tok, cell.timeout_s)
+        }
+        let fin_s = now_unix_s()
+
+        match exec_res {
+            .Ok(out) => {
+                let c_status = if out.timed_out {
+                    "failed"
+                } else if out.exit_code == 0i64 {
+                    "succeeded"
+                } else {
+                    "failed"
+                }
+                let red_out = plasma_core.redact_secrets(out.stdout)
+                let red_err = plasma_core.redact_secrets(out.stderr)
+                store.finish_cell(cell.id, c_status, out.exit_code, fin_s, out.duration_ms, red_out, red_err)?
+                transcript.push_str("=== cell[${cell.cell_index}] ${cell.name} [${c_status} rc=${out.exit_code} ${out.duration_ms}ms] ===\n")
+                transcript.push_str(red_out)
+                if !red_out.ends_with("\n") && !red_out.is_empty() {
+                    transcript.push_byte(10u8)
+                }
+                if !red_err.is_empty() {
+                    transcript.push_str("[stderr]\n")
+                    transcript.push_str(red_err)
+                    if !red_err.ends_with("\n") {
+                        transcript.push_byte(10u8)
+                    }
+                }
+                transcript.push_byte(10u8)
+
+                if cell.is_cleanup {
+                    if parse_cleanup_telemetry(out.stdout) is .Some(ct) {
+                        cleanup_ok = ct.cleanup_ok
+                        post_vram = ct.post_vram_mib
+                        post_disk = ct.post_disk_free_gib
+                        if !ct.custom_error.is_empty() && err_summary.is_empty() {
+                            err_summary = "cleanup_code warning: ${ct.custom_error}"
+                        }
+                    } else {
+                        cleanup_ok = out.exit_code == 0i64 && !out.timed_out
+                    }
+                } else if out.timed_out || out.exit_code != 0i64 {
+                    user_failed = true
+                    final_rc = if out.timed_out { 124i64 } else { out.exit_code }
+                    err_summary = if out.timed_out {
+                        "cell[${cell.cell_index}] '${cell.name}' timed out after ${cell.timeout_s}s"
+                    } else {
+                        "cell[${cell.cell_index}] '${cell.name}' exited with code ${out.exit_code}"
+                    }
+                }
+            }
+            .Err(ce) => {
+                store.finish_cell(cell.id, "failed", 2i64, fin_s, 0i64, "", ce.msg)?
+                transcript.push_str("=== cell[${cell.cell_index}] ${cell.name} [ERROR] ===\n${ce.msg}\n\n")
+                if cell.is_cleanup {
+                    cleanup_ok = false
+                } else {
+                    user_failed = true
+                    final_rc = 2i64
+                    err_summary = "cell[${cell.cell_index}] runner error: ${ce.msg}"
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Hygiene auto-heal: if cleanup failed or VRAM remained > 2048 MiB, reset ONLY the kernel (VM stays hot!).
+    if !cleanup_ok || post_vram > plasma_core.VRAM_LEAK_HEAL_THRESHOLD_MIB {
+        log_stderr("hygiene guard triggered after ${job.ticket_key} (cleanup_ok=${cleanup_ok}, post_vram=${post_vram} MiB): restarting remote kernel (VM preserved)")
+        let healed = restart_remote_kernel(tools, colab_cfg, rec.runtime_id)
+        transcript.push_str("[plasma-hygiene] kernel_restart=${healed} (post_vram=${post_vram} MiB)\n")
+        if healed {
+            cleanup_ok = true
+        }
+    }
+
+    let _ = try std.sys.Fs.make_dir_all(logs_dir)
+    let log_file = "${logs_dir}/${job.ticket_key}.log"
+    let _ = try std.sys.Fs.write(log_file, std.bytes.of_str(transcript.to_str() ?? ""))
+
+    let final_status = if was_cancelled {
+        "cancelled"
+    } else if user_failed {
+        "failed"
+    } else {
+        "succeeded"
+    }
+    store.finish_job(
+        job.id,
+        final_status,
+        final_rc,
+        cleanup_ok,
+        post_vram,
+        post_disk,
+        err_summary,
+        log_file,
+        now_unix_s(),
+    )?
+    store.set_active_job_marker("", -1i64)?
+    rec.vram_used_mib = post_vram
+    rec.disk_free_gib = post_disk
+    rec.active_job_key = ""
+    rec.active_cell_index = -1i64
+    store.save_runtime(rec.clone())?
+    log_stderr("finished ${job.ticket_key} [${final_status}] rc=${final_rc} cleanup_ok=${cleanup_ok} post_vram=${post_vram} MiB")
+    rec
+}
+
+pub fn run_daemon(opts: DaemonOptions) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let tools = resolve_tools()?
+    let project = resolve_quota_project(opts.project, tools)?
+    let state_dir = parent_dir(opts.db_path)
+    let eff_state_dir = if state_dir.is_empty() { default_state_dir() } else { state_dir }
+    let colab_cfg = colab_config_path_for(opts.db_path)
+    let logs_dir = logs_dir_for(opts.db_path)
+    let _ = try std.sys.Fs.make_dir_all(eff_state_dir)
+    let _ = try std.sys.Fs.make_dir_all(logs_dir)
+
+    let store = PlasmaStore.open(opts.db_path)?
+    defer PlasmaStore.close(move store)
+
+    let my_pid = std.sys.Process.pid().to_i64()
+    let prev_d = store.load_daemon()?
+    if prev_d.pid > 0i64 && prev_d.pid != my_pid && is_pid_alive(prev_d.pid) {
+        fail CliError { msg: "another plasma daemon is already running (pid=${prev_d.pid}); run `plasma status` or `plasma daemon stop`" }
+    }
+
+    let now_s = now_unix_s()
+    let recovered = store.recover_crashed_jobs(now_s)?
+    if recovered > 0i64 {
+        log_stderr("recovered ${recovered} stale running job(s) from previous daemon session")
+    }
+
+    let d_init = DaemonRecord {
+        pid: my_pid,
+        phase: "PREFLIGHT",
+        status_msg: "preflight checks passed (project=${project})",
+        profile: opts.profile.clone(),
+        custom_ladder: opts.custom_ladder.clone(),
+        min_tier: opts.min_tier.clone(),
+        allow_t4_stay: opts.allow_t4_stay,
+        t4_retry_interval_s: opts.t4_retry_interval_s,
+        heartbeat_interval_s: opts.heartbeat_interval_s,
+        started_at_s: now_s,
+        last_tick_at_s: now_s,
+        last_upgrade_attempt_s: now_s,
+        upgrade_requested: false,
+        disconnect_approved: false,
+        disconnect_reason: "",
+        stop_requested: false,
+    }
+    store.save_daemon(d_init)?
+    log_stderr("daemon starting pid=${my_pid} db=${opts.db_path} project=${project} profile=${opts.profile} allow_t4_stay=${opts.allow_t4_stay}")
+
+    // Phase 1: Boot-up sequence (adopt existing GPU or walk greedy ladder).
+    let active_rt = boot_acquire_phase(mut store, tools, eff_state_dir, colab_cfg, project, opts)?
+
+    // Phase 2: Main service loop.
+    let loop_active = true
+    while loop_active {
+        let tick_s = now_unix_s()
+        let cur_d = store.load_daemon()?
+        if cur_d.stop_requested {
+            log_stderr("stop_requested received; exiting daemon cleanly (Colab GPU VM NOT disconnected)")
+            let stop_d = cur_d
+            stop_d.pid = 0i64
+            stop_d.phase = "STOPPED"
+            stop_d.status_msg = "daemon stopped by request; GPU VM preserved"
+            stop_d.stop_requested = false
+            stop_d.last_tick_at_s = tick_s
+            store.save_daemon(stop_d)?
+            return 0u8
+        }
+
+        // Strict user-approval-only disconnect path.
+        if cur_d.disconnect_approved {
+            if active_rt is .Some(r) {
+                log_stderr("executing USER-APPROVED disconnect of ${r.runtime_name} (${r.tier}): ${cur_d.disconnect_reason}")
+                let _ = try delete_public_runtime(tools, eff_state_dir, project, r.runtime_name)
+                store.save_runtime(empty_runtime_record())?
+                active_rt = .None
+            }
+            let cleared = cur_d
+            cleared.disconnect_approved = false
+            cleared.disconnect_reason = ""
+            cleared.phase = "OFFLINE"
+            cleared.status_msg = "runtime disconnected by explicit user approval"
+            cleared.last_tick_at_s = now_unix_s()
+            store.save_daemon(cleared)?
+            if opts.once {
+                return 0u8
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: opts.poll_interval_s * 1_000_000_000i64 })
+            continue
+        }
+
+        match active_rt {
+            .Some(rec_val) => {
+                let rec = rec_val.clone()
+                // Keep-hot heartbeat & token refresh.
+                let hb_due = (tick_s - rec.last_heartbeat_s) >= opts.heartbeat_interval_s || token_needs_refresh(rec.token_expires_at, tick_s)
+                if hb_due {
+                    match refresh_and_heartbeat(mut store, tools, eff_state_dir, colab_cfg, project, move rec)? {
+                        .Some(updated) => { rec = updated }
+                        .None => {
+                            active_rt = .None
+                            if opts.once { return 0u8 }
+                            continue
+                        }
+                    }
+                }
+
+                // Drain next eligible queued job ticket.
+                let cur_tier = plasma_core.tier_from_spec(rec.accelerator, rec.shape)
+                let claimed = store.claim_next_job(cur_tier, rec.has_optix, now_unix_s())?
+                match claimed {
+                    .Some(job) => {
+                        rec = execute_claimed_job(mut store, tools, eff_state_dir, colab_cfg, logs_dir, project, job, move rec)?
+                        let ready_phase = if plasma_core.tier_meets_target(cur_tier, opts.allow_t4_stay) { "READY_HOT" } else { "READY_T4_RETRYING" }
+                        store.update_daemon_phase(ready_phase, "idle on ${rec.tier} (${rec.gpu_name})", now_unix_s())?
+                        active_rt = .Some(rec)
+                    }
+                    .None => {
+                        // Idle: check if temporary T4 should retry the L4+ ladder.
+                        active_rt = maybe_upgrade_from_t4(mut store, tools, eff_state_dir, colab_cfg, project, opts, move rec)?
+                        let ph = match active_rt {
+                            .Some(r2) => {
+                                let t2 = plasma_core.tier_from_spec(r2.accelerator, r2.shape)
+                                if plasma_core.tier_meets_target(t2, opts.allow_t4_stay) { "READY_HOT" } else { "READY_T4_RETRYING" }
+                            }
+                            .None => "NO_GPU",
+                        }
+                        store.update_daemon_phase(ph, "idle; polling ticket queue", now_unix_s())?
+                    }
+                }
+            }
+            .None => {
+                // No GPU yet: retry acquisition periodically when quota allows.
+                if (tick_s - cur_d.last_upgrade_attempt_s) >= opts.t4_retry_interval_s || cur_d.upgrade_requested {
+                    let u = cur_d
+                    u.upgrade_requested = false
+                    u.last_upgrade_attempt_s = tick_s
+                    store.save_daemon(u)?
+                    active_rt = boot_acquire_phase(mut store, tools, eff_state_dir, colab_cfg, project, opts)?
+                } else {
+                    store.update_daemon_phase("NO_GPU", "waiting for next ladder window", tick_s)?
+                }
+            }
+        }
+
+        if opts.once {
+            let done_d = store.load_daemon()?
+            done_d.pid = 0i64
+            done_d.phase = "STOPPED"
+            done_d.last_tick_at_s = now_unix_s()
+            store.save_daemon(done_d)?
+            return 0u8
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: opts.poll_interval_s * 1_000_000_000i64 })
+    }
+    0u8
+}

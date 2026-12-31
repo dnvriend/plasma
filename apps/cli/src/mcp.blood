@@ -1,0 +1,190 @@
+/// Native Blood stdio MCP server (`plasma mcp`) exposing 9 context-budget-safe tools
+/// backed by the shared SQLite WAL database (`~/.config/plasma/plasma.db`).
+namespace plasma_cli
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct EmptyArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SubmitJobArgs {
+    title: str
+    code: str = ""
+    cells: Vec<plasma_core.CellSpec> = []
+    priority: i64 = 1i64
+    min_tier: str = "L4"
+    needs_optix: bool = false
+    gcs_bucket: str = ""
+    gcs_prefix: str = ""
+    gcs_inputs: Vec<str> = []
+    gcs_outputs: Vec<str> = []
+    cleanup_code: str = ""
+    submitted_by: str = "mcp-agent"
+    external_ticket: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ListJobsArgs {
+    status: str = ""
+    submitted_by: str = ""
+    external_ticket: str = ""
+    limit: u64 = 20u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobKeyArgs {
+    ticket_key: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JobLogsArgs {
+    ticket_key: str
+    cell_index: i64 = -1i64
+    tail_lines: u64 = 80u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ApproveDisconnectArgs {
+    confirm_user_approved: bool = false
+    reason: str
+}
+
+const EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+const SUBMIT_SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string","description":"Short human-readable job title."},"code":{"type":"string","description":"Single-cell Python code shorthand (ignored if cells[] is provided)."},"cells":{"type":"array","description":"Ordered notebook-style Python cells to run sequentially on the GPU.","items":{"type":"object","properties":{"name":{"type":"string"},"code":{"type":"string"},"timeout_s":{"type":"integer"}},"required":["code"],"additionalProperties":false}},"priority":{"type":"integer","description":"0=urgent, 1=normal (default), 2=background, 3=low."},"min_tier":{"type":"string","description":"Minimum GPU tier: T4, L4 (default), A100, A100:HIGHMEM, H100, G4."},"needs_optix":{"type":"boolean","description":"Require hardware RT/OptiX cores (G4, L4, T4)."},"gcs_bucket":{"type":"string","description":"Optional GCS bucket (defaults to PLASMA_GCS_BUCKET env var)."},"gcs_prefix":{"type":"string","description":"Out-of-band GCS prefix strictly under colab-staging/."},"gcs_inputs":{"type":"array","items":{"type":"string"}},"gcs_outputs":{"type":"array","items":{"type":"string"}},"cleanup_code":{"type":"string","description":"Optional extra Python cleanup code run before automatic /content/plasma/jobs/<JOB-n> removal."},"submitted_by":{"type":"string","description":"Calling agent identifier."},"external_ticket":{"type":"string","description":"Related external ticket key e.g. PROJ-42."}},"required":["title"],"additionalProperties":false}"#
+const LIST_JOBS_SCHEMA: str = r#"{"type":"object","properties":{"status":{"type":"string","description":"Filter by status: queued, running, succeeded, failed, cancelled."},"submitted_by":{"type":"string"},"external_ticket":{"type":"string"},"limit":{"type":"integer","description":"Max rows returned (default 20, 0 for all)."}},"additionalProperties":false}"#
+const JOB_KEY_SCHEMA: str = r#"{"type":"object","properties":{"ticket_key":{"type":"string","description":"Ticket key e.g. JOB-1."}},"required":["ticket_key"],"additionalProperties":false}"#
+const JOB_LOGS_SCHEMA: str = r#"{"type":"object","properties":{"ticket_key":{"type":"string","description":"Ticket key e.g. JOB-1."},"cell_index":{"type":"integer","description":"Specific cell index (0-based) or -1 for all cells."},"tail_lines":{"type":"integer","description":"Trailing lines to return (default 80 to protect context budget; 0 for all)."}},"required":["ticket_key"],"additionalProperties":false}"#
+const DISCONNECT_SCHEMA: str = r#"{"type":"object","properties":{"confirm_user_approved":{"type":"boolean","description":"MUST be true ONLY after explicit user approval to disconnect the GPU."},"reason":{"type":"string","description":"Audit reason provided by the user."}},"required":["confirm_user_approved","reason"],"additionalProperties":false}"#
+
+pub fn serve_mcp(db_path: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new("gpu_status", "Inspect live daemon phase, active Colab GPU tier/VRAM/temp/OptiX, burn rate, active job, queue depth, and create quota headroom.", mcp.Schema.parse(EMPTY_SCHEMA)?),
+                mcp.Tool.new("quota_status", "Inspect rolling 1m/4h/24h create_runtime_requests quota budget and Colab compute-unit balance.", mcp.Schema.parse(EMPTY_SCHEMA)?),
+                mcp.Tool.new("submit_job", "Schedule a cell-based Python job ticket (JOB-n) on the hot Colab GPU. Stage large assets out-of-band under GCS colab-staging/. An automatic VM cleanup cell is always appended.", mcp.Schema.parse(SUBMIT_SCHEMA)?),
+                mcp.Tool.new("list_jobs", "List queued, running, and completed GPU tickets with status counts (default limit 20).", mcp.Schema.parse(LIST_JOBS_SCHEMA)?),
+                mcp.Tool.new("get_job", "Inspect a ticket's status, per-cell results, GCS manifest, and post-job VM cleanup verification.", mcp.Schema.parse(JOB_KEY_SCHEMA)?),
+                mcp.Tool.new("get_job_logs", "Fetch paginated stdout/stderr logs for a ticket or single cell (default tail_lines=80).", mcp.Schema.parse(JOB_LOGS_SCHEMA)?),
+                mcp.Tool.new("cancel_job", "Cancel a queued job immediately or signal a running job to skip remaining cells and run cleanup.", mcp.Schema.parse(JOB_KEY_SCHEMA)?),
+                mcp.Tool.new("request_upgrade", "Ask the daemon to retry the upper GPU ladder (G4->H100->A100->L4) when currently idle on a temporary T4.", mcp.Schema.parse(EMPTY_SCHEMA)?),
+                mcp.Tool.new("approve_disconnect", "RESTRICTED: Queue user-approved termination of the active Colab GPU. NEVER call without explicit user approval.", mcp.Schema.parse(DISCONNECT_SCHEMA)?),
+            ]
+        })?
+        let config = mcp.Session.Config.new("plasma", plasma_core.VERSION.clone())
+        config.instructions = .Some("Call gpu_status first to inspect the live Colab GPU and daemon phase. Upload/download large assets out-of-band via GCS under colab-staging/. Schedule work with submit_job using ordered cells (each job gets /content/plasma/jobs/JOB-n and an automatic cleanup cell). Poll progress via get_job and get_job_logs. NEVER call approve_disconnect without explicit user approval.")
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = handle_mcp_tool(db_path, call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail CliError { msg: message }
+        mcp.stdio.Error { message, .. } => fail CliError { msg: message }
+    }
+}
+
+priv fn handle_mcp_tool(
+    db_path: str,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        let store = PlasmaStore.open(db_path)?
+        defer PlasmaStore.close(move store)
+        let now_s = now_unix_s()
+
+        match call.name {
+            "gpu_status" => {
+                let _ = call.decode<EmptyArgs>()?
+                let rep = build_status_report(mut store, now_s)?
+                mcp.Tool.Result.text(std.json.encode(rep))
+            }
+            "quota_status" => {
+                let _ = call.decode<EmptyArgs>()?
+                let q = store.load_quota_summary(now_s)?
+                let r = store.load_runtime()?
+                let rep = plasma_core.QuotaReport {
+                    ok: true,
+                    project: r.project,
+                    quota: q,
+                    cu_balance: r.cu_balance,
+                    burn_rate_hr: r.burn_rate_hr,
+                    active_assignments: if r.active { 1i64 } else { 0i64 },
+                    eligible_gpus: ["G4", "H100", "A100", "L4", "T4"],
+                }
+                mcp.Tool.Result.text(std.json.encode(rep))
+            }
+            "submit_job" => {
+                let a = call.decode<SubmitJobArgs>()?
+                let cells: Vec<plasma_core.CellSpec> = if !a.cells.is_empty() {
+                    a.cells
+                } else if !a.code.trim().is_empty() {
+                    [plasma_core.CellSpec { name: "main", code: a.code, timeout_s: plasma_core.DEFAULT_CELL_TIMEOUT_S }]
+                } else {
+                    fail CliError { msg: "provide either `cells` or non-empty `code`" }
+                }
+                let eff_bucket = if a.gcs_bucket.trim().is_empty() { default_gcs_bucket() } else { a.gcs_bucket }
+                let res = store.submit_job(SubmitJobInput {
+                    title: a.title,
+                    submitted_by: a.submitted_by,
+                    external_ticket: a.external_ticket,
+                    priority: a.priority,
+                    min_tier: a.min_tier,
+                    needs_optix: a.needs_optix,
+                    gcs_bucket: eff_bucket,
+                    gcs_prefix: a.gcs_prefix,
+                    gcs_inputs: a.gcs_inputs,
+                    gcs_outputs: a.gcs_outputs,
+                    cleanup_code: a.cleanup_code,
+                    cells: cells,
+                }, now_s)?
+                mcp.Tool.Result.text(std.json.encode(res))
+            }
+            "list_jobs" => {
+                let a = call.decode<ListJobsArgs>()?
+                let list = store.list_jobs(a.status, a.submitted_by, a.external_ticket, a.limit)?
+                mcp.Tool.Result.text(std.json.encode(list))
+            }
+            "get_job" => {
+                let a = call.decode<JobKeyArgs>()?
+                let detail = store.get_job_detail(a.ticket_key)?
+                mcp.Tool.Result.text(std.json.encode(detail))
+            }
+            "get_job_logs" => {
+                let a = call.decode<JobLogsArgs>()?
+                let logs = store.get_job_logs(a.ticket_key, a.cell_index, a.tail_lines)?
+                mcp.Tool.Result.text(std.json.encode(logs))
+            }
+            "cancel_job" => {
+                let a = call.decode<JobKeyArgs>()?
+                let res = store.cancel_job(a.ticket_key, now_s)?
+                mcp.Tool.Result.text(std.json.encode(res))
+            }
+            "request_upgrade" => {
+                let _ = call.decode<EmptyArgs>()?
+                let res = store.request_upgrade()?
+                mcp.Tool.Result.text(std.json.encode(res))
+            }
+            "approve_disconnect" => {
+                let a = call.decode<ApproveDisconnectArgs>()?
+                if !a.confirm_user_approved {
+                    fail CliError { msg: "REFUSED: approve_disconnect requires confirm_user_approved=true ONLY after explicit user approval" }
+                }
+                let res = store.approve_disconnect(a.reason)?
+                mcp.Tool.Result.text(std.json.encode(res))
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        CliError { msg } => mcp.Tool.Result.error(msg)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}

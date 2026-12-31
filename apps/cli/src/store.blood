@@ -1,0 +1,1125 @@
+/// Pure-Blood `bsqlite` WAL database store for Plasma (`~/.config/plasma/plasma.db`).
+/// Single schema shared safely across the central daemon, CLI clients, and MCP servers.
+namespace plasma_cli
+
+pub struct CliError {
+    pub msg: str
+}
+
+pub linear struct PlasmaStore {
+    db: bsqlite.Database
+}
+
+pub struct SubmitJobInput {
+    pub title: str
+    pub submitted_by: str
+    pub external_ticket: str
+    pub priority: i64
+    pub min_tier: str
+    pub needs_optix: bool
+    pub gcs_bucket: str
+    pub gcs_prefix: str
+    pub gcs_inputs: Vec<str>
+    pub gcs_outputs: Vec<str>
+    pub cleanup_code: str
+    pub cells: Vec<plasma_core.CellSpec>
+}
+
+pub struct ClaimedJob {
+    pub id: i64
+    pub ticket_key: str
+    pub title: str
+    pub gcs_bucket: str
+    pub gcs_prefix: str
+    pub cleanup_code: str
+    pub cells: Vec<ClaimedCell>
+}
+
+pub struct ClaimedCell {
+    pub id: i64
+    pub cell_index: i64
+    pub name: str
+    pub code: str
+    pub timeout_s: i64
+    pub is_cleanup: bool
+}
+
+pub struct DaemonRecord {
+    pub pid: i64
+    pub phase: str
+    pub status_msg: str
+    pub profile: str
+    pub custom_ladder: str
+    pub min_tier: str
+    pub allow_t4_stay: bool
+    pub t4_retry_interval_s: i64
+    pub heartbeat_interval_s: i64
+    pub started_at_s: i64
+    pub last_tick_at_s: i64
+    pub last_upgrade_attempt_s: i64
+    pub upgrade_requested: bool
+    pub disconnect_approved: bool
+    pub disconnect_reason: str
+    pub stop_requested: bool
+}
+
+pub struct RuntimeRecord {
+    pub active: bool
+    pub runtime_id: str
+    pub runtime_name: str
+    pub endpoint: str
+    pub proxy_url: str
+    pub token: str
+    pub token_expires_at: str
+    pub project: str
+    pub tier: str
+    pub accelerator: str
+    pub shape: str
+    pub gpu_name: str
+    pub vram_total_mib: i64
+    pub vram_used_mib: i64
+    pub gpu_util_pct: i64
+    pub gpu_temp_c: i64
+    pub compute_cap: str
+    pub has_optix: bool
+    pub cpu_count: i64
+    pub ram_gib: f64
+    pub disk_free_gib: f64
+    pub python_ver: str
+    pub torch_ver: str
+    pub cuda_ok: bool
+    pub cu_balance: f64
+    pub burn_rate_hr: f64
+    pub acquired_at_s: i64
+    pub last_heartbeat_s: i64
+    pub active_job_key: str
+    pub active_cell_index: i64
+}
+
+pub fn now_unix_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn txt(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn col_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+priv fn col_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    match rows.cell(row, col) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => f,
+            .None => (v.as_i64() ?? 0i64).to_f64(),
+        },
+        .None => 0.0,
+    }
+}
+
+priv fn col_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn col_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool {
+    col_i64(rows, row, col) != 0i64
+}
+
+priv fn init_schema(mut db: bsqlite.Database, use_wal: bool) needs { std.sys.Fs } fails { CliError } {
+    try {
+        if use_wal {
+            let _ = db.exec("PRAGMA journal_mode=WAL;")?
+            let _ = db.exec("PRAGMA synchronous=NORMAL;")?
+        }
+        let ddl = "CREATE TABLE IF NOT EXISTS daemon_state (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL DEFAULT 0, phase TEXT NOT NULL DEFAULT 'OFFLINE', status_msg TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL DEFAULT 'modeling', custom_ladder TEXT NOT NULL DEFAULT '', min_tier TEXT NOT NULL DEFAULT 'T4', allow_t4_stay INTEGER NOT NULL DEFAULT 0, t4_retry_interval_s INTEGER NOT NULL DEFAULT 900, heartbeat_interval_s INTEGER NOT NULL DEFAULT 900, started_at_s INTEGER NOT NULL DEFAULT 0, last_tick_at_s INTEGER NOT NULL DEFAULT 0, last_upgrade_attempt_s INTEGER NOT NULL DEFAULT 0, upgrade_requested INTEGER NOT NULL DEFAULT 0, disconnect_approved INTEGER NOT NULL DEFAULT 0, disconnect_reason TEXT NOT NULL DEFAULT '', stop_requested INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS runtime_state (id INTEGER PRIMARY KEY CHECK (id = 1), active INTEGER NOT NULL DEFAULT 0, runtime_id TEXT NOT NULL DEFAULT '', runtime_name TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', proxy_url TEXT NOT NULL DEFAULT '', token TEXT NOT NULL DEFAULT '', token_expires_at TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '', tier TEXT NOT NULL DEFAULT 'UNKNOWN', accelerator TEXT NOT NULL DEFAULT '', shape TEXT NOT NULL DEFAULT '', gpu_name TEXT NOT NULL DEFAULT '', vram_total_mib INTEGER NOT NULL DEFAULT 0, vram_used_mib INTEGER NOT NULL DEFAULT 0, gpu_util_pct INTEGER NOT NULL DEFAULT 0, gpu_temp_c INTEGER NOT NULL DEFAULT 0, compute_cap TEXT NOT NULL DEFAULT '', has_optix INTEGER NOT NULL DEFAULT 0, cpu_count INTEGER NOT NULL DEFAULT 0, ram_gib REAL NOT NULL DEFAULT 0.0, disk_free_gib REAL NOT NULL DEFAULT 0.0, python_ver TEXT NOT NULL DEFAULT '', torch_ver TEXT NOT NULL DEFAULT '', cuda_ok INTEGER NOT NULL DEFAULT 0, cu_balance REAL NOT NULL DEFAULT 0.0, burn_rate_hr REAL NOT NULL DEFAULT 0.0, acquired_at_s INTEGER NOT NULL DEFAULT 0, last_heartbeat_s INTEGER NOT NULL DEFAULT 0, active_job_key TEXT NOT NULL DEFAULT '', active_cell_index INTEGER NOT NULL DEFAULT -1); CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_key TEXT NOT NULL UNIQUE, title TEXT NOT NULL, submitted_by TEXT NOT NULL DEFAULT 'agent', external_ticket TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 1, min_tier TEXT NOT NULL DEFAULT 'L4', needs_optix INTEGER NOT NULL DEFAULT 0, gcs_bucket TEXT NOT NULL DEFAULT '', gcs_prefix TEXT NOT NULL DEFAULT '', gcs_inputs_json TEXT NOT NULL DEFAULT '[]', gcs_outputs_json TEXT NOT NULL DEFAULT '[]', cleanup_code TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued', cancel_requested INTEGER NOT NULL DEFAULT 0, created_at_s INTEGER NOT NULL, started_at_s INTEGER NOT NULL DEFAULT 0, finished_at_s INTEGER NOT NULL DEFAULT 0, exit_code INTEGER NOT NULL DEFAULT -1, cleanup_ok INTEGER NOT NULL DEFAULT 0, post_vram_mib INTEGER NOT NULL DEFAULT 0, post_disk_free_gib REAL NOT NULL DEFAULT 0.0, error_msg TEXT NOT NULL DEFAULT '', log_path TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS job_cells (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL, cell_index INTEGER NOT NULL, name TEXT NOT NULL, code TEXT NOT NULL, timeout_s INTEGER NOT NULL DEFAULT 1800, is_cleanup INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', exit_code INTEGER NOT NULL DEFAULT -1, started_at_s INTEGER NOT NULL DEFAULT 0, finished_at_s INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, stdout TEXT NOT NULL DEFAULT '', stderr TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS quota_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_s INTEGER NOT NULL, project TEXT NOT NULL, accelerator TEXT NOT NULL, shape TEXT NOT NULL, outcome TEXT NOT NULL); INSERT OR IGNORE INTO daemon_state (id) VALUES (1); INSERT OR IGNORE INTO runtime_state (id) VALUES (1);"
+        let _ = db.exec(ddl)?
+    } catch {
+        e => fail CliError { msg: "sqlite schema error: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn PlasmaStore.open(path: str) -> PlasmaStore needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    if path == ":memory:" {
+        return PlasmaStore.open_memory()?
+    }
+    let parent = parent_dir(path)
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail CliError { msg: "failed to create db directory ${parent}: ${e}" }
+        }
+    }
+    let db = try {
+        bsqlite.Database.open_rw(path)?
+    } catch {
+        e => fail CliError { msg: "failed to open sqlite db ${path}: ${bsqlite.error_text(e)}" }
+    }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    init_schema(mut db, true)?
+    PlasmaStore { db: move db }
+}
+
+pub fn PlasmaStore.open_memory() -> PlasmaStore needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let db = try {
+        bsqlite.Database.open_memory_rw()?
+    } catch {
+        e => fail CliError { msg: "failed to open in-memory sqlite db: ${bsqlite.error_text(e)}" }
+    }
+    errdefer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    init_schema(mut db, false)?
+    PlasmaStore { db: move db }
+}
+
+pub fn PlasmaStore.close(move store: PlasmaStore) needs { std.sys.Fs } {
+    let PlasmaStore { db } = move store
+    bsqlite.Database.close(move db)
+}
+
+pub fn PlasmaStore.load_daemon(mut store: PlasmaStore) -> DaemonRecord needs { std.sys.Fs } fails { CliError } {
+    let rows = try {
+        store.db.query("SELECT pid, phase, status_msg, profile, custom_ladder, min_tier, allow_t4_stay, t4_retry_interval_s, heartbeat_interval_s, started_at_s, last_tick_at_s, last_upgrade_attempt_s, upgrade_requested, disconnect_approved, disconnect_reason, stop_requested FROM daemon_state WHERE id = 1")?
+    } catch {
+        e => fail CliError { msg: "load_daemon failed: ${bsqlite.error_text(e)}" }
+    }
+    if rows.is_empty() {
+        return DaemonRecord {
+            pid: 0i64,
+            phase: "OFFLINE",
+            status_msg: "",
+            profile: "modeling",
+            custom_ladder: "",
+            min_tier: "T4",
+            allow_t4_stay: false,
+            t4_retry_interval_s: plasma_core.DEFAULT_T4_RETRY_INTERVAL_S,
+            heartbeat_interval_s: plasma_core.DEFAULT_HEARTBEAT_INTERVAL_S,
+            started_at_s: 0i64,
+            last_tick_at_s: 0i64,
+            last_upgrade_attempt_s: 0i64,
+            upgrade_requested: false,
+            disconnect_approved: false,
+            disconnect_reason: "",
+            stop_requested: false,
+        }
+    }
+    DaemonRecord {
+        pid: col_i64(rows, 0u64, 0u64),
+        phase: col_str(rows, 0u64, 1u64),
+        status_msg: col_str(rows, 0u64, 2u64),
+        profile: col_str(rows, 0u64, 3u64),
+        custom_ladder: col_str(rows, 0u64, 4u64),
+        min_tier: col_str(rows, 0u64, 5u64),
+        allow_t4_stay: col_bool(rows, 0u64, 6u64),
+        t4_retry_interval_s: col_i64(rows, 0u64, 7u64),
+        heartbeat_interval_s: col_i64(rows, 0u64, 8u64),
+        started_at_s: col_i64(rows, 0u64, 9u64),
+        last_tick_at_s: col_i64(rows, 0u64, 10u64),
+        last_upgrade_attempt_s: col_i64(rows, 0u64, 11u64),
+        upgrade_requested: col_bool(rows, 0u64, 12u64),
+        disconnect_approved: col_bool(rows, 0u64, 13u64),
+        disconnect_reason: col_str(rows, 0u64, 14u64),
+        stop_requested: col_bool(rows, 0u64, 15u64),
+    }
+}
+
+pub fn PlasmaStore.save_daemon(mut store: PlasmaStore, d: DaemonRecord) needs { std.sys.Fs } fails { CliError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(d.pid),
+        txt(d.phase),
+        txt(d.status_msg),
+        txt(d.profile),
+        txt(d.custom_ladder),
+        txt(d.min_tier),
+        bsqlite.OwnedVal.Int(if d.allow_t4_stay { 1i64 } else { 0i64 }),
+        bsqlite.OwnedVal.Int(d.t4_retry_interval_s),
+        bsqlite.OwnedVal.Int(d.heartbeat_interval_s),
+        bsqlite.OwnedVal.Int(d.started_at_s),
+        bsqlite.OwnedVal.Int(d.last_tick_at_s),
+        bsqlite.OwnedVal.Int(d.last_upgrade_attempt_s),
+        bsqlite.OwnedVal.Int(if d.upgrade_requested { 1i64 } else { 0i64 }),
+        bsqlite.OwnedVal.Int(if d.disconnect_approved { 1i64 } else { 0i64 }),
+        txt(d.disconnect_reason),
+        bsqlite.OwnedVal.Int(if d.stop_requested { 1i64 } else { 0i64 }),
+    ]
+    try {
+        let _ = store.db.exec_params(
+            "UPDATE daemon_state SET pid=?, phase=?, status_msg=?, profile=?, custom_ladder=?, min_tier=?, allow_t4_stay=?, t4_retry_interval_s=?, heartbeat_interval_s=?, started_at_s=?, last_tick_at_s=?, last_upgrade_attempt_s=?, upgrade_requested=?, disconnect_approved=?, disconnect_reason=?, stop_requested=? WHERE id = 1",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail CliError { msg: "save_daemon failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn PlasmaStore.update_daemon_phase(
+    mut store: PlasmaStore,
+    phase: str,
+    status_msg: str,
+    tick_s: i64,
+) needs { std.sys.Fs } fails { CliError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        txt(phase),
+        txt(status_msg),
+        bsqlite.OwnedVal.Int(tick_s),
+    ]
+    try {
+        let _ = store.db.exec_params(
+            "UPDATE daemon_state SET phase=?, status_msg=?, last_tick_at_s=? WHERE id = 1",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail CliError { msg: "update_daemon_phase failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn PlasmaStore.load_runtime(mut store: PlasmaStore) -> RuntimeRecord needs { std.sys.Fs } fails { CliError } {
+    let rows = try {
+        store.db.query("SELECT active, runtime_id, runtime_name, endpoint, proxy_url, token, token_expires_at, project, tier, accelerator, shape, gpu_name, vram_total_mib, vram_used_mib, gpu_util_pct, gpu_temp_c, compute_cap, has_optix, cpu_count, ram_gib, disk_free_gib, python_ver, torch_ver, cuda_ok, cu_balance, burn_rate_hr, acquired_at_s, last_heartbeat_s, active_job_key, active_cell_index FROM runtime_state WHERE id = 1")?
+    } catch {
+        e => fail CliError { msg: "load_runtime failed: ${bsqlite.error_text(e)}" }
+    }
+    if rows.is_empty() {
+        return empty_runtime_record()
+    }
+    RuntimeRecord {
+        active: col_bool(rows, 0u64, 0u64),
+        runtime_id: col_str(rows, 0u64, 1u64),
+        runtime_name: col_str(rows, 0u64, 2u64),
+        endpoint: col_str(rows, 0u64, 3u64),
+        proxy_url: col_str(rows, 0u64, 4u64),
+        token: col_str(rows, 0u64, 5u64),
+        token_expires_at: col_str(rows, 0u64, 6u64),
+        project: col_str(rows, 0u64, 7u64),
+        tier: col_str(rows, 0u64, 8u64),
+        accelerator: col_str(rows, 0u64, 9u64),
+        shape: col_str(rows, 0u64, 10u64),
+        gpu_name: col_str(rows, 0u64, 11u64),
+        vram_total_mib: col_i64(rows, 0u64, 12u64),
+        vram_used_mib: col_i64(rows, 0u64, 13u64),
+        gpu_util_pct: col_i64(rows, 0u64, 14u64),
+        gpu_temp_c: col_i64(rows, 0u64, 15u64),
+        compute_cap: col_str(rows, 0u64, 16u64),
+        has_optix: col_bool(rows, 0u64, 17u64),
+        cpu_count: col_i64(rows, 0u64, 18u64),
+        ram_gib: col_f64(rows, 0u64, 19u64),
+        disk_free_gib: col_f64(rows, 0u64, 20u64),
+        python_ver: col_str(rows, 0u64, 21u64),
+        torch_ver: col_str(rows, 0u64, 22u64),
+        cuda_ok: col_bool(rows, 0u64, 23u64),
+        cu_balance: col_f64(rows, 0u64, 24u64),
+        burn_rate_hr: col_f64(rows, 0u64, 25u64),
+        acquired_at_s: col_i64(rows, 0u64, 26u64),
+        last_heartbeat_s: col_i64(rows, 0u64, 27u64),
+        active_job_key: col_str(rows, 0u64, 28u64),
+        active_cell_index: col_i64(rows, 0u64, 29u64),
+    }
+}
+
+pub fn empty_runtime_record() -> RuntimeRecord {
+    RuntimeRecord {
+        active: false,
+        runtime_id: "",
+        runtime_name: "",
+        endpoint: "",
+        proxy_url: "",
+        token: "",
+        token_expires_at: "",
+        project: "",
+        tier: "UNKNOWN",
+        accelerator: "",
+        shape: "",
+        gpu_name: "",
+        vram_total_mib: 0i64,
+        vram_used_mib: 0i64,
+        gpu_util_pct: 0i64,
+        gpu_temp_c: 0i64,
+        compute_cap: "",
+        has_optix: false,
+        cpu_count: 0i64,
+        ram_gib: 0.0,
+        disk_free_gib: 0.0,
+        python_ver: "",
+        torch_ver: "",
+        cuda_ok: false,
+        cu_balance: 0.0,
+        burn_rate_hr: 0.0,
+        acquired_at_s: 0i64,
+        last_heartbeat_s: 0i64,
+        active_job_key: "",
+        active_cell_index: -1i64,
+    }
+}
+
+pub fn PlasmaStore.save_runtime(mut store: PlasmaStore, r: RuntimeRecord) needs { std.sys.Fs } fails { CliError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(if r.active { 1i64 } else { 0i64 }),
+        txt(r.runtime_id),
+        txt(r.runtime_name),
+        txt(r.endpoint),
+        txt(r.proxy_url),
+        txt(r.token),
+        txt(r.token_expires_at),
+        txt(r.project),
+        txt(r.tier),
+        txt(r.accelerator),
+        txt(r.shape),
+        txt(r.gpu_name),
+        bsqlite.OwnedVal.Int(r.vram_total_mib),
+        bsqlite.OwnedVal.Int(r.vram_used_mib),
+        bsqlite.OwnedVal.Int(r.gpu_util_pct),
+        bsqlite.OwnedVal.Int(r.gpu_temp_c),
+        txt(r.compute_cap),
+        bsqlite.OwnedVal.Int(if r.has_optix { 1i64 } else { 0i64 }),
+        bsqlite.OwnedVal.Int(r.cpu_count),
+        bsqlite.OwnedVal.Real(r.ram_gib),
+        bsqlite.OwnedVal.Real(r.disk_free_gib),
+        txt(r.python_ver),
+        txt(r.torch_ver),
+        bsqlite.OwnedVal.Int(if r.cuda_ok { 1i64 } else { 0i64 }),
+        bsqlite.OwnedVal.Real(r.cu_balance),
+        bsqlite.OwnedVal.Real(r.burn_rate_hr),
+        bsqlite.OwnedVal.Int(r.acquired_at_s),
+        bsqlite.OwnedVal.Int(r.last_heartbeat_s),
+        txt(r.active_job_key),
+        bsqlite.OwnedVal.Int(r.active_cell_index),
+    ]
+    try {
+        let _ = store.db.exec_params(
+            "UPDATE runtime_state SET active=?, runtime_id=?, runtime_name=?, endpoint=?, proxy_url=?, token=?, token_expires_at=?, project=?, tier=?, accelerator=?, shape=?, gpu_name=?, vram_total_mib=?, vram_used_mib=?, gpu_util_pct=?, gpu_temp_c=?, compute_cap=?, has_optix=?, cpu_count=?, ram_gib=?, disk_free_gib=?, python_ver=?, torch_ver=?, cuda_ok=?, cu_balance=?, burn_rate_hr=?, acquired_at_s=?, last_heartbeat_s=?, active_job_key=?, active_cell_index=? WHERE id = 1",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail CliError { msg: "save_runtime failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn PlasmaStore.set_active_job_marker(
+    mut store: PlasmaStore,
+    job_key: str,
+    cell_index: i64,
+) needs { std.sys.Fs } fails { CliError } {
+    let params: Vec<bsqlite.OwnedVal> = [txt(job_key), bsqlite.OwnedVal.Int(cell_index)]
+    try {
+        let _ = store.db.exec_params(
+            "UPDATE runtime_state SET active_job_key=?, active_cell_index=? WHERE id = 1",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail CliError { msg: "set_active_job_marker failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn PlasmaStore.record_quota_event(
+    mut store: PlasmaStore,
+    ts_s: i64,
+    project: str,
+    accelerator: str,
+    shape: str,
+    outcome: str,
+) needs { std.sys.Fs } fails { CliError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(ts_s),
+        txt(project),
+        txt(accelerator),
+        txt(shape),
+        txt(outcome),
+    ]
+    try {
+        let _ = store.db.exec_params(
+            "INSERT INTO quota_events (ts_s, project, accelerator, shape, outcome) VALUES (?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail CliError { msg: "record_quota_event failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn PlasmaStore.load_quota_summary(mut store: PlasmaStore, now_s: i64) -> plasma_core.QuotaSummary needs { std.sys.Fs } fails { CliError } {
+    let cutoff = now_s - 86_400i64
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cutoff)]
+    let rows = try {
+        store.db.query_params("SELECT ts_s FROM quota_events WHERE ts_s >= ?", params.view_of())?
+    } catch {
+        e => fail CliError { msg: "load_quota_summary failed: ${bsqlite.error_text(e)}" }
+    }
+    let ts_list: Vec<i64> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        ts_list.push(col_i64(rows, i, 0u64))
+        i = i + 1u64
+    }
+    plasma_core.compute_quota_summary(ts_list.view_of(), now_s)
+}
+
+pub fn PlasmaStore.queue_counts(mut store: PlasmaStore) -> plasma_core.QueueCounts needs { std.sys.Fs } fails { CliError } {
+    let rows = try {
+        store.db.query("SELECT status, COUNT(*) FROM jobs GROUP BY status")?
+    } catch {
+        e => fail CliError { msg: "queue_counts failed: ${bsqlite.error_text(e)}" }
+    }
+    let c = plasma_core.QueueCounts {
+        queued: 0u64,
+        running: 0u64,
+        succeeded: 0u64,
+        failed: 0u64,
+        cancelled: 0u64,
+    }
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let st = col_str(rows, i, 0u64)
+        let n_raw = col_i64(rows, i, 1u64)
+        let n = if n_raw > 0i64 { n_raw.to_u64() } else { 0u64 }
+        if st == "queued" {
+            c.queued = n
+        } else if st == "running" {
+            c.running = n
+        } else if st == "succeeded" {
+            c.succeeded = n
+        } else if st == "failed" {
+            c.failed = n
+        } else if st == "cancelled" {
+            c.cancelled = n
+        }
+        i = i + 1u64
+    }
+    c
+}
+
+/// Atomically enqueue a cell-based job ticket plus its mandatory trailing VM cleanup cell.
+pub fn PlasmaStore.submit_job(
+    mut store: PlasmaStore,
+    inp: SubmitJobInput,
+    now_s: i64,
+) -> plasma_core.SubmitResultView needs { std.sys.Fs } fails { CliError } {
+    if inp.title.trim().is_empty() {
+        fail CliError { msg: "job title cannot be empty" }
+    }
+    if inp.cells.is_empty() {
+        fail CliError { msg: "job must contain at least one cell" }
+    }
+    let safe_prefix = try {
+        plasma_core.validate_gcs_prefix(inp.gcs_prefix)?
+    } catch {
+        e => fail CliError { msg: e.msg }
+    }
+    let min_tier_norm = if inp.min_tier.trim().is_empty() {
+        "L4"
+    } else {
+        std.text.ascii_upper_str(inp.min_tier.trim())
+    }
+    if min_tier_norm != "T4" && min_tier_norm != "A100" && plasma_core.parse_tier_token(min_tier_norm) == plasma_core.GpuTier.Unknown {
+        fail CliError { msg: "invalid min_tier '${inp.min_tier}' (valid: T4, L4, A100, A100:HIGHMEM, H100, G4)" }
+    }
+    let bucket = if inp.gcs_bucket.trim().is_empty() {
+        plasma_core.DEFAULT_GCS_BUCKET.clone()
+    } else {
+        inp.gcs_bucket.trim().clone()
+    }
+    let prio = if inp.priority < 0i64 {
+        0i64
+    } else if inp.priority > 3i64 {
+        3i64
+    } else {
+        inp.priority
+    }
+    let sub_by = if inp.submitted_by.trim().is_empty() { "agent" } else { inp.submitted_by.trim() }
+    let inputs_json = std.json.encode(inp.gcs_inputs)
+    let outputs_json = std.json.encode(inp.gcs_outputs)
+
+    let job_id: i64 = 0i64
+    let ticket_key: str = ""
+    try {
+        let _ = store.db.exec("BEGIN IMMEDIATE")?
+        let next_rows = store.db.query("SELECT COALESCE(MAX(id), 0) + 1 FROM jobs")?
+        let next_id = if next_rows.is_empty() { 1i64 } else { col_i64(next_rows, 0u64, 0u64) }
+        ticket_key = "JOB-${next_id}"
+        let j_params: Vec<bsqlite.OwnedVal> = [
+            txt(ticket_key),
+            txt(inp.title.trim()),
+            txt(sub_by),
+            txt(inp.external_ticket.trim()),
+            bsqlite.OwnedVal.Int(prio),
+            txt(min_tier_norm),
+            bsqlite.OwnedVal.Int(if inp.needs_optix { 1i64 } else { 0i64 }),
+            txt(bucket),
+            txt(safe_prefix),
+            txt(inputs_json),
+            txt(outputs_json),
+            txt(inp.cleanup_code),
+            bsqlite.OwnedVal.Int(now_s),
+        ]
+        let _ = store.db.exec_params(
+            "INSERT INTO jobs (ticket_key, title, submitted_by, external_ticket, priority, min_tier, needs_optix, gcs_bucket, gcs_prefix, gcs_inputs_json, gcs_outputs_json, cleanup_code, status, created_at_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+            j_params.view_of(),
+        )?
+        job_id = store.db.last_insert_rowid()
+        let final_key = "JOB-${job_id}"
+        if final_key != ticket_key {
+            let upd: Vec<bsqlite.OwnedVal> = [txt(final_key), bsqlite.OwnedVal.Int(job_id)]
+            let _ = store.db.exec_params("UPDATE jobs SET ticket_key=? WHERE id=?", upd.view_of())?
+            ticket_key = final_key
+        }
+
+        let idx: u64 = 0u64
+        while idx < inp.cells.len() {
+            let c = inp.cells[idx]
+            let cname = if c.name.trim().is_empty() { "cell_${idx}" } else { c.name.trim() }
+            let tout = if c.timeout_s <= 0i64 { plasma_core.DEFAULT_CELL_TIMEOUT_S } else { c.timeout_s }
+            let c_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(job_id),
+                bsqlite.OwnedVal.Int(idx.to_i64()),
+                txt(cname),
+                txt(c.code),
+                bsqlite.OwnedVal.Int(tout),
+                bsqlite.OwnedVal.Int(0i64),
+            ]
+            let _ = store.db.exec_params(
+                "INSERT INTO job_cells (job_id, cell_index, name, code, timeout_s, is_cleanup, status) VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+                c_params.view_of(),
+            )?
+            idx = idx + 1u64
+        }
+
+        // Mandatory invariant (13): append automatic VM cleanup cell to every ticket.
+        let clean_idx = inp.cells.len().to_i64()
+        let clean_code = plasma_core.build_cleanup_cell_code(ticket_key, inp.cleanup_code)
+        let cl_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(job_id),
+            bsqlite.OwnedVal.Int(clean_idx),
+            txt("_plasma_cleanup"),
+            txt(clean_code),
+            bsqlite.OwnedVal.Int(plasma_core.CLEANUP_CELL_TIMEOUT_S),
+            bsqlite.OwnedVal.Int(1i64),
+        ]
+        let _ = store.db.exec_params(
+            "INSERT INTO job_cells (job_id, cell_index, name, code, timeout_s, is_cleanup, status) VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+            cl_params.view_of(),
+        )?
+        let _ = store.db.exec("COMMIT")?
+    } catch {
+        e => {
+            let _ = try store.db.exec("ROLLBACK")
+            fail CliError { msg: "submit_job failed: ${bsqlite.error_text(e)}" }
+        }
+    }
+
+    let d = store.load_daemon()?
+    let r = store.load_runtime()?
+    plasma_core.SubmitResultView {
+        ok: true,
+        ticket_key: ticket_key.clone(),
+        job_id: job_id,
+        status: "queued",
+        cell_count: inp.cells.len() + 1u64,
+        work_dir: "/content/plasma/jobs/${ticket_key}",
+        gcs_bucket: bucket,
+        gcs_prefix: safe_prefix,
+        daemon_phase: d.phase,
+        active_gpu_tier: if r.active { r.tier } else { "NONE" },
+    }
+}
+
+/// Recover any jobs left in `running` state after a daemon crash/restart.
+pub fn PlasmaStore.recover_crashed_jobs(mut store: PlasmaStore, now_s: i64) -> i64 needs { std.sys.Fs } fails { CliError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now_s)]
+    try {
+        let changed = store.db.exec_params(
+            "UPDATE jobs SET status='failed', finished_at_s=?, error_msg='daemon restarted while job was running' WHERE status='running'",
+            params.view_of(),
+        )?
+        let _ = store.db.exec("UPDATE job_cells SET status='failed' WHERE status='running'")?
+        changed
+    } catch {
+        e => fail CliError { msg: "recover_crashed_jobs failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+/// Claim the next eligible queued job that matches the currently active GPU tier & OptiX capability.
+pub fn PlasmaStore.claim_next_job(
+    mut store: PlasmaStore,
+    current_tier: plasma_core.GpuTier,
+    current_has_optix: bool,
+    now_s: i64,
+) -> Option<ClaimedJob> needs { std.sys.Fs } fails { CliError } {
+    let rows = try {
+        store.db.query("SELECT id, ticket_key, title, min_tier, needs_optix, gcs_bucket, gcs_prefix, cleanup_code FROM jobs WHERE status='queued' ORDER BY priority ASC, id ASC LIMIT 50")?
+    } catch {
+        e => fail CliError { msg: "claim_next_job query failed: ${bsqlite.error_text(e)}" }
+    }
+    let chosen_row: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let min_t = col_str(rows, i, 3u64)
+        let req_optix = col_bool(rows, i, 4u64)
+        if plasma_core.tier_meets_job_min(current_tier, min_t) && (!req_optix || current_has_optix) {
+            chosen_row = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let row_idx = match chosen_row {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    let job_id = col_i64(rows, row_idx, 0u64)
+    let ticket_key = col_str(rows, row_idx, 1u64)
+    let title = col_str(rows, row_idx, 2u64)
+    let gcs_bucket = col_str(rows, row_idx, 5u64)
+    let gcs_prefix = col_str(rows, row_idx, 6u64)
+    let cleanup_code = col_str(rows, row_idx, 7u64)
+
+    let claim_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(job_id)]
+    let changed = try {
+        store.db.exec_params("UPDATE jobs SET status='running', started_at_s=? WHERE id=? AND status='queued'", claim_p.view_of())?
+    } catch {
+        e => fail CliError { msg: "claim_next_job update failed: ${bsqlite.error_text(e)}" }
+    }
+    if changed == 0i64 {
+        return .None
+    }
+
+    let c_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(job_id)]
+    let c_rows = try {
+        store.db.query_params("SELECT id, cell_index, name, code, timeout_s, is_cleanup FROM job_cells WHERE job_id=? ORDER BY cell_index ASC", c_p.view_of())?
+    } catch {
+        e => fail CliError { msg: "claim_next_job cells failed: ${bsqlite.error_text(e)}" }
+    }
+    let cells: Vec<ClaimedCell> = []
+    let k: u64 = 0u64
+    while k < c_rows.len() {
+        cells.push(ClaimedCell {
+            id: col_i64(c_rows, k, 0u64),
+            cell_index: col_i64(c_rows, k, 1u64),
+            name: col_str(c_rows, k, 2u64),
+            code: col_str(c_rows, k, 3u64),
+            timeout_s: col_i64(c_rows, k, 4u64),
+            is_cleanup: col_bool(c_rows, k, 5u64),
+        })
+        k = k + 1u64
+    }
+
+    .Some(ClaimedJob {
+        id: job_id,
+        ticket_key: ticket_key,
+        title: title,
+        gcs_bucket: gcs_bucket,
+        gcs_prefix: gcs_prefix,
+        cleanup_code: cleanup_code,
+        cells: cells,
+    })
+}
+
+pub fn PlasmaStore.is_job_cancel_requested(mut store: PlasmaStore, job_id: i64) -> bool needs { std.sys.Fs } fails { CliError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(job_id)]
+    let rows = try {
+        store.db.query_params("SELECT cancel_requested FROM jobs WHERE id=?", p.view_of())?
+    } catch {
+        e => fail CliError { msg: "is_job_cancel_requested failed: ${bsqlite.error_text(e)}" }
+    }
+    if rows.is_empty() { false } else { col_bool(rows, 0u64, 0u64) }
+}
+
+pub fn PlasmaStore.mark_cell_running(mut store: PlasmaStore, cell_id: i64, now_s: i64) needs { std.sys.Fs } fails { CliError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(cell_id)]
+    try {
+        let _ = store.db.exec_params("UPDATE job_cells SET status='running', started_at_s=? WHERE id=?", p.view_of())?
+    } catch {
+        e => fail CliError { msg: "mark_cell_running failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn PlasmaStore.finish_cell(
+    mut store: PlasmaStore,
+    cell_id: i64,
+    status: str,
+    exit_code: i64,
+    finished_at_s: i64,
+    duration_ms: i64,
+    stdout: str,
+    stderr: str,
+) needs { std.sys.Fs } fails { CliError } {
+    let clean_out = plasma_core.cap_log_text(plasma_core.redact_secrets(stdout), plasma_core.MAX_CELL_LOG_BYTES)
+    let clean_err = plasma_core.cap_log_text(plasma_core.redact_secrets(stderr), plasma_core.MAX_CELL_LOG_BYTES)
+    let p: Vec<bsqlite.OwnedVal> = [
+        txt(status),
+        bsqlite.OwnedVal.Int(exit_code),
+        bsqlite.OwnedVal.Int(finished_at_s),
+        bsqlite.OwnedVal.Int(duration_ms),
+        txt(clean_out),
+        txt(clean_err),
+        bsqlite.OwnedVal.Int(cell_id),
+    ]
+    try {
+        let _ = store.db.exec_params(
+            "UPDATE job_cells SET status=?, exit_code=?, finished_at_s=?, duration_ms=?, stdout=?, stderr=? WHERE id=?",
+            p.view_of(),
+        )?
+    } catch {
+        e => fail CliError { msg: "finish_cell failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn PlasmaStore.finish_job(
+    mut store: PlasmaStore,
+    job_id: i64,
+    status: str,
+    exit_code: i64,
+    cleanup_ok: bool,
+    post_vram_mib: i64,
+    post_disk_free_gib: f64,
+    error_msg: str,
+    log_path: str,
+    finished_at_s: i64,
+) needs { std.sys.Fs } fails { CliError } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        txt(status),
+        bsqlite.OwnedVal.Int(exit_code),
+        bsqlite.OwnedVal.Int(if cleanup_ok { 1i64 } else { 0i64 }),
+        bsqlite.OwnedVal.Int(post_vram_mib),
+        bsqlite.OwnedVal.Real(post_disk_free_gib),
+        txt(plasma_core.redact_secrets(error_msg)),
+        txt(log_path),
+        bsqlite.OwnedVal.Int(finished_at_s),
+        bsqlite.OwnedVal.Int(job_id),
+    ]
+    try {
+        let _ = store.db.exec_params(
+            "UPDATE jobs SET status=?, exit_code=?, cleanup_ok=?, post_vram_mib=?, post_disk_free_gib=?, error_msg=?, log_path=?, finished_at_s=? WHERE id=?",
+            p.view_of(),
+        )?
+    } catch {
+        e => fail CliError { msg: "finish_job failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn PlasmaStore.list_jobs(
+    mut store: PlasmaStore,
+    status_filter: str,
+    submitted_by_filter: str,
+    ext_ticket_filter: str,
+    limit: u64,
+) -> plasma_core.JobListView needs { std.sys.Fs } fails { CliError } {
+    let counts = store.queue_counts()?
+    let rows = try {
+        store.db.query("SELECT j.id, j.ticket_key, j.title, j.status, j.priority, j.min_tier, j.needs_optix, j.submitted_by, j.external_ticket, j.cleanup_ok, j.exit_code, j.created_at_s, j.started_at_s, j.finished_at_s, (SELECT COUNT(*) FROM job_cells c WHERE c.job_id = j.id) FROM jobs j ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, j.priority ASC, j.id DESC")?
+    } catch {
+        e => fail CliError { msg: "list_jobs failed: ${bsqlite.error_text(e)}" }
+    }
+    let st_f = std.text.ascii_lower_str(status_filter.trim())
+    let by_f = submitted_by_filter.trim()
+    let tk_f = ext_ticket_filter.trim()
+
+    let matched: Vec<plasma_core.JobSummaryView> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let st = col_str(rows, i, 3u64)
+        let by = col_str(rows, i, 7u64)
+        let tk = col_str(rows, i, 8u64)
+        let ok_st = st_f.is_empty() || st == st_f
+        let ok_by = by_f.is_empty() || by == by_f
+        let ok_tk = tk_f.is_empty() || tk == tk_f
+        if ok_st && ok_by && ok_tk {
+            let cc_raw = col_i64(rows, i, 14u64)
+            matched.push(plasma_core.JobSummaryView {
+                id: col_i64(rows, i, 0u64),
+                ticket_key: col_str(rows, i, 1u64),
+                title: col_str(rows, i, 2u64),
+                status: st,
+                priority: col_i64(rows, i, 4u64),
+                min_tier: col_str(rows, i, 5u64),
+                needs_optix: col_bool(rows, i, 6u64),
+                submitted_by: by,
+                external_ticket: tk,
+                cell_count: if cc_raw > 0i64 { cc_raw.to_u64() } else { 0u64 },
+                cleanup_ok: col_bool(rows, i, 9u64),
+                exit_code: col_i64(rows, i, 10u64),
+                created_at_s: col_i64(rows, i, 11u64),
+                started_at_s: col_i64(rows, i, 12u64),
+                finished_at_s: col_i64(rows, i, 13u64),
+            })
+        }
+        i = i + 1u64
+    }
+    let total = matched.len()
+    let truncated = limit > 0u64 && total > limit
+    let final_jobs: Vec<plasma_core.JobSummaryView> = if truncated {
+        let cap: Vec<plasma_core.JobSummaryView> = []
+        let k: u64 = 0u64
+        while k < limit {
+            cap.push(matched[k].clone())
+            k = k + 1u64
+        }
+        cap
+    } else {
+        matched
+    }
+    plasma_core.JobListView {
+        ok: true,
+        counts: counts,
+        total_matched: total,
+        truncated: truncated,
+        jobs: final_jobs,
+    }
+}
+
+pub fn PlasmaStore.get_job_detail(
+    mut store: PlasmaStore,
+    ticket_key: str,
+) -> plasma_core.JobDetailView needs { std.sys.Fs } fails { CliError } {
+    let key_norm = std.text.ascii_upper_str(ticket_key.trim())
+    let p: Vec<bsqlite.OwnedVal> = [txt(key_norm)]
+    let rows = try {
+        store.db.query_params("SELECT id, ticket_key, title, status, priority, min_tier, needs_optix, submitted_by, external_ticket, gcs_bucket, gcs_prefix, gcs_inputs_json, gcs_outputs_json, exit_code, cleanup_ok, post_vram_mib, post_disk_free_gib, error_msg, log_path, created_at_s, started_at_s, finished_at_s FROM jobs WHERE ticket_key=?", p.view_of())?
+    } catch {
+        e => fail CliError { msg: "get_job_detail failed: ${bsqlite.error_text(e)}" }
+    }
+    if rows.is_empty() {
+        fail CliError { msg: "job ticket not found: ${key_norm}" }
+    }
+    let job_id = col_i64(rows, 0u64, 0u64)
+    let cp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(job_id)]
+    let c_rows = try {
+        store.db.query_params("SELECT cell_index, name, is_cleanup, status, exit_code, timeout_s, duration_ms, stdout, stderr FROM job_cells WHERE job_id=? ORDER BY cell_index ASC", cp.view_of())?
+    } catch {
+        e => fail CliError { msg: "get_job_detail cells failed: ${bsqlite.error_text(e)}" }
+    }
+    let cells: Vec<plasma_core.CellView> = []
+    let i: u64 = 0u64
+    while i < c_rows.len() {
+        let out_tail = plasma_core.slice_log_tail(col_str(c_rows, i, 7u64), 20u64).text
+        let err_tail = plasma_core.slice_log_tail(col_str(c_rows, i, 8u64), 10u64).text
+        cells.push(plasma_core.CellView {
+            cell_index: col_i64(c_rows, i, 0u64),
+            name: col_str(c_rows, i, 1u64),
+            is_cleanup: col_bool(c_rows, i, 2u64),
+            status: col_str(c_rows, i, 3u64),
+            exit_code: col_i64(c_rows, i, 4u64),
+            timeout_s: col_i64(c_rows, i, 5u64),
+            duration_ms: col_i64(c_rows, i, 6u64),
+            stdout_tail: out_tail,
+            stderr_tail: err_tail,
+        })
+        i = i + 1u64
+    }
+    let in_opt: Option<Vec<str>> = try std.json.decode<Vec<str>>(col_str(rows, 0u64, 11u64))
+    let out_opt: Option<Vec<str>> = try std.json.decode<Vec<str>>(col_str(rows, 0u64, 12u64))
+    let in_list: Vec<str> = in_opt ?? []
+    let out_list: Vec<str> = out_opt ?? []
+
+    plasma_core.JobDetailView {
+        ok: true,
+        id: job_id,
+        ticket_key: col_str(rows, 0u64, 1u64),
+        title: col_str(rows, 0u64, 2u64),
+        status: col_str(rows, 0u64, 3u64),
+        priority: col_i64(rows, 0u64, 4u64),
+        min_tier: col_str(rows, 0u64, 5u64),
+        needs_optix: col_bool(rows, 0u64, 6u64),
+        submitted_by: col_str(rows, 0u64, 7u64),
+        external_ticket: col_str(rows, 0u64, 8u64),
+        gcs_bucket: col_str(rows, 0u64, 9u64),
+        gcs_prefix: col_str(rows, 0u64, 10u64),
+        gcs_inputs: in_list,
+        gcs_outputs: out_list,
+        exit_code: col_i64(rows, 0u64, 13u64),
+        cleanup_ok: col_bool(rows, 0u64, 14u64),
+        post_vram_mib: col_i64(rows, 0u64, 15u64),
+        post_disk_free_gib: col_f64(rows, 0u64, 16u64),
+        error_msg: col_str(rows, 0u64, 17u64),
+        log_path: col_str(rows, 0u64, 18u64),
+        created_at_s: col_i64(rows, 0u64, 19u64),
+        started_at_s: col_i64(rows, 0u64, 20u64),
+        finished_at_s: col_i64(rows, 0u64, 21u64),
+        cells: cells,
+    }
+}
+
+pub fn PlasmaStore.get_job_logs(
+    mut store: PlasmaStore,
+    ticket_key: str,
+    cell_index: i64,
+    tail_lines: u64,
+) -> plasma_core.JobLogsView needs { std.sys.Fs } fails { CliError } {
+    let key_norm = std.text.ascii_upper_str(ticket_key.trim())
+    let p: Vec<bsqlite.OwnedVal> = [txt(key_norm)]
+    let rows = try {
+        store.db.query_params("SELECT id, status, log_path FROM jobs WHERE ticket_key=?", p.view_of())?
+    } catch {
+        e => fail CliError { msg: "get_job_logs failed: ${bsqlite.error_text(e)}" }
+    }
+    if rows.is_empty() {
+        fail CliError { msg: "job ticket not found: ${key_norm}" }
+    }
+    let job_id = col_i64(rows, 0u64, 0u64)
+    let job_status = col_str(rows, 0u64, 1u64)
+    let log_path = col_str(rows, 0u64, 2u64)
+
+    let c_rows = if cell_index >= 0i64 {
+        let cp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(job_id), bsqlite.OwnedVal.Int(cell_index)]
+        try {
+            store.db.query_params("SELECT cell_index, name, status, stdout, stderr FROM job_cells WHERE job_id=? AND cell_index=? ORDER BY cell_index ASC", cp.view_of())?
+        } catch {
+            e => fail CliError { msg: "get_job_logs cell query failed: ${bsqlite.error_text(e)}" }
+        }
+    } else {
+        let cp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(job_id)]
+        try {
+            store.db.query_params("SELECT cell_index, name, status, stdout, stderr FROM job_cells WHERE job_id=? ORDER BY cell_index ASC", cp.view_of())?
+        } catch {
+            e => fail CliError { msg: "get_job_logs cells query failed: ${bsqlite.error_text(e)}" }
+        }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < c_rows.len() {
+        let ci = col_i64(c_rows, i, 0u64)
+        let cname = col_str(c_rows, i, 1u64)
+        let cst = col_str(c_rows, i, 2u64)
+        let sout = col_str(c_rows, i, 3u64)
+        let serr = col_str(c_rows, i, 4u64)
+        buf.push_str("=== cell[")
+        buf.push_i64(ci)
+        buf.push_str("] ")
+        buf.push_str(cname)
+        buf.push_str(" [")
+        buf.push_str(cst)
+        buf.push_str("] ===\n")
+        if !sout.is_empty() {
+            buf.push_str(sout)
+            if !sout.ends_with("\n") {
+                buf.push_byte(10u8)
+            }
+        }
+        if !serr.is_empty() {
+            buf.push_str("[stderr]\n")
+            buf.push_str(serr)
+            if !serr.ends_with("\n") {
+                buf.push_byte(10u8)
+            }
+        }
+        i = i + 1u64
+    }
+    let full = buf.to_str() ?? ""
+    let sl = plasma_core.slice_log_tail(full, tail_lines)
+    plasma_core.JobLogsView {
+        ok: true,
+        ticket_key: key_norm,
+        status: job_status,
+        cell_index: cell_index,
+        total_lines: sl.total_lines,
+        shown_lines: sl.shown_lines,
+        truncated: sl.truncated,
+        log_path: log_path,
+        text: sl.text,
+    }
+}
+
+pub fn PlasmaStore.cancel_job(
+    mut store: PlasmaStore,
+    ticket_key: str,
+    now_s: i64,
+) -> plasma_core.ActionResultView needs { std.sys.Fs } fails { CliError } {
+    let key_norm = std.text.ascii_upper_str(ticket_key.trim())
+    let p: Vec<bsqlite.OwnedVal> = [txt(key_norm)]
+    let rows = try {
+        store.db.query_params("SELECT id, status FROM jobs WHERE ticket_key=?", p.view_of())?
+    } catch {
+        e => fail CliError { msg: "cancel_job failed: ${bsqlite.error_text(e)}" }
+    }
+    if rows.is_empty() {
+        fail CliError { msg: "job ticket not found: ${key_norm}" }
+    }
+    let job_id = col_i64(rows, 0u64, 0u64)
+    let st = col_str(rows, 0u64, 1u64)
+    if st == "queued" {
+        let up: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(job_id)]
+        let jp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(job_id)]
+        try {
+            let _ = store.db.exec_params("UPDATE jobs SET status='cancelled', cancel_requested=1, finished_at_s=? WHERE id=?", up.view_of())?
+            let _ = store.db.exec_params("UPDATE job_cells SET status='skipped' WHERE job_id=?", jp.view_of())?
+        } catch {
+            e => fail CliError { msg: "cancel_job update failed: ${bsqlite.error_text(e)}" }
+        }
+        return plasma_core.ActionResultView {
+            ok: true,
+            action: "cancel_job",
+            target: key_norm,
+            message: "queued job cancelled immediately",
+        }
+    }
+    if st == "running" {
+        let jp2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(job_id)]
+        try {
+            let _ = store.db.exec_params("UPDATE jobs SET cancel_requested=1 WHERE id=?", jp2.view_of())?
+        } catch {
+            e => fail CliError { msg: "cancel_job flag failed: ${bsqlite.error_text(e)}" }
+        }
+        return plasma_core.ActionResultView {
+            ok: true,
+            action: "cancel_job",
+            target: key_norm,
+            message: "cancellation signalled; daemon will skip remaining cells and run VM cleanup",
+        }
+    }
+    plasma_core.ActionResultView {
+        ok: true,
+        action: "cancel_job",
+        target: key_norm,
+        message: "job is already in terminal state '${st}'",
+    }
+}
+
+pub fn PlasmaStore.request_upgrade(mut store: PlasmaStore) -> plasma_core.ActionResultView needs { std.sys.Fs } fails { CliError } {
+    try {
+        let _ = store.db.exec("UPDATE daemon_state SET upgrade_requested=1 WHERE id=1")?
+    } catch {
+        e => fail CliError { msg: "request_upgrade failed: ${bsqlite.error_text(e)}" }
+    }
+    plasma_core.ActionResultView {
+        ok: true,
+        action: "request_upgrade",
+        target: "daemon",
+        message: "upgrade requested; daemon will retry the upper GPU ladder when idle on T4",
+    }
+}
+
+pub fn PlasmaStore.request_daemon_stop(mut store: PlasmaStore) needs { std.sys.Fs } fails { CliError } {
+    try {
+        let _ = store.db.exec("UPDATE daemon_state SET stop_requested=1 WHERE id=1")?
+    } catch {
+        e => fail CliError { msg: "request_daemon_stop failed: ${bsqlite.error_text(e)}" }
+    }
+}
+
+pub fn PlasmaStore.approve_disconnect(
+    mut store: PlasmaStore,
+    reason: str,
+) -> plasma_core.ActionResultView needs { std.sys.Fs } fails { CliError } {
+    let clean_reason = reason.trim()
+    if clean_reason.is_empty() {
+        fail CliError { msg: "disconnect approval requires a non-empty reason" }
+    }
+    let p: Vec<bsqlite.OwnedVal> = [txt(clean_reason)]
+    try {
+        let _ = store.db.exec_params("UPDATE daemon_state SET disconnect_approved=1, disconnect_reason=? WHERE id=1", p.view_of())?
+    } catch {
+        e => fail CliError { msg: "approve_disconnect failed: ${bsqlite.error_text(e)}" }
+    }
+    plasma_core.ActionResultView {
+        ok: true,
+        action: "approve_disconnect",
+        target: "runtime",
+        message: "user-approved disconnect queued; daemon will cleanly delete the active Colab GPU runtime once current job finishes",
+    }
+}

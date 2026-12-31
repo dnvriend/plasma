@@ -1,0 +1,456 @@
+/// Structured views, JSON DTOs, and 1-screen agent-first formatters for Plasma.
+namespace plasma_core
+
+@derive(std.Json)
+pub struct ErrorJson {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct CellSpec {
+    pub name: str = "main"
+    pub code: str
+    pub timeout_s: i64 = 1800i64
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct QueueCounts {
+    pub queued: u64
+    pub running: u64
+    pub succeeded: u64
+    pub failed: u64
+    pub cancelled: u64
+}
+
+@derive(std.Json)
+pub struct DaemonView {
+    pub alive: bool
+    pub pid: i64
+    pub phase: str
+    pub status_msg: str
+    pub profile: str
+    pub min_tier: str
+    pub allow_t4_stay: bool
+    pub t4_retry_interval_s: i64
+    pub heartbeat_interval_s: i64
+    pub started_at_s: i64
+    pub last_tick_at_s: i64
+    pub upgrade_requested: bool
+    pub disconnect_approved: bool
+}
+
+@derive(std.Json)
+pub struct RuntimeView {
+    pub active: bool
+    pub runtime_id: str
+    pub runtime_name: str
+    pub endpoint: str
+    pub proxy_url: str
+    pub project: str
+    pub tier: str
+    pub accelerator: str
+    pub shape: str
+    pub prized: bool
+    pub has_optix: bool
+    pub gpu_name: str
+    pub vram_total_mib: i64
+    pub vram_used_mib: i64
+    pub gpu_util_pct: i64
+    pub gpu_temp_c: i64
+    pub compute_cap: str
+    pub cpu_count: i64
+    pub ram_gib: f64
+    pub disk_free_gib: f64
+    pub python_ver: str
+    pub torch_ver: str
+    pub cuda_ok: bool
+    pub cu_balance: f64
+    pub burn_rate_hr: f64
+    pub token_expires_at: str
+    pub acquired_at_s: i64
+    pub last_heartbeat_s: i64
+    pub active_job_key: str
+    pub active_cell_index: i64
+}
+
+@derive(std.Json)
+pub struct StatusReport {
+    pub ok: bool
+    pub daemon: DaemonView
+    pub runtime: RuntimeView
+    pub queue: QueueCounts
+    pub quota: QuotaSummary
+    pub policy: str
+}
+
+@derive(std.Json)
+pub struct JobSummaryView {
+    pub id: i64
+    pub ticket_key: str
+    pub title: str
+    pub status: str
+    pub priority: i64
+    pub min_tier: str
+    pub needs_optix: bool
+    pub submitted_by: str
+    pub external_ticket: str
+    pub cell_count: u64
+    pub cleanup_ok: bool
+    pub exit_code: i64
+    pub created_at_s: i64
+    pub started_at_s: i64
+    pub finished_at_s: i64
+}
+
+@derive(std.Json)
+pub struct JobListView {
+    pub ok: bool
+    pub counts: QueueCounts
+    pub total_matched: u64
+    pub truncated: bool
+    pub jobs: Vec<JobSummaryView>
+}
+
+@derive(std.Json)
+pub struct CellView {
+    pub cell_index: i64
+    pub name: str
+    pub is_cleanup: bool
+    pub status: str
+    pub exit_code: i64
+    pub timeout_s: i64
+    pub duration_ms: i64
+    pub stdout_tail: str
+    pub stderr_tail: str
+}
+
+@derive(std.Json)
+pub struct JobDetailView {
+    pub ok: bool
+    pub id: i64
+    pub ticket_key: str
+    pub title: str
+    pub status: str
+    pub priority: i64
+    pub min_tier: str
+    pub needs_optix: bool
+    pub submitted_by: str
+    pub external_ticket: str
+    pub gcs_bucket: str
+    pub gcs_prefix: str
+    pub gcs_inputs: Vec<str>
+    pub gcs_outputs: Vec<str>
+    pub exit_code: i64
+    pub cleanup_ok: bool
+    pub post_vram_mib: i64
+    pub post_disk_free_gib: f64
+    pub error_msg: str
+    pub log_path: str
+    pub created_at_s: i64
+    pub started_at_s: i64
+    pub finished_at_s: i64
+    pub cells: Vec<CellView>
+}
+
+@derive(std.Json)
+pub struct JobLogsView {
+    pub ok: bool
+    pub ticket_key: str
+    pub status: str
+    pub cell_index: i64
+    pub total_lines: u64
+    pub shown_lines: u64
+    pub truncated: bool
+    pub log_path: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct SubmitResultView {
+    pub ok: bool
+    pub ticket_key: str
+    pub job_id: i64
+    pub status: str
+    pub cell_count: u64
+    pub work_dir: str
+    pub gcs_bucket: str
+    pub gcs_prefix: str
+    pub daemon_phase: str
+    pub active_gpu_tier: str
+}
+
+@derive(std.Json)
+pub struct ActionResultView {
+    pub ok: bool
+    pub action: str
+    pub target: str
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct QuotaReport {
+    pub ok: bool
+    pub project: str
+    pub quota: QuotaSummary
+    pub cu_balance: f64
+    pub burn_rate_hr: f64
+    pub active_assignments: i64
+    pub eligible_gpus: Vec<str>
+}
+
+pub fn format_error_json(msg: str) -> str {
+    std.json.encode(ErrorJson { ok: false, error: msg.clone() })
+}
+
+pub fn format_status_text(rep: StatusReport) -> str {
+    let b = std.bytes.Bytes.new()
+    let d_state = if rep.daemon.alive { "ALIVE" } else { "STOPPED" }
+    b.push_str("DAEMON:  ")
+    b.push_str(d_state)
+    b.push_str(" (pid=")
+    b.push_i64(rep.daemon.pid)
+    b.push_str(", phase=")
+    b.push_str(rep.daemon.phase)
+    b.push_str(", profile=")
+    b.push_str(rep.daemon.profile)
+    b.push_str(")\n")
+    if !rep.daemon.status_msg.is_empty() {
+        b.push_str("DETAIL:  ")
+        b.push_str(rep.daemon.status_msg)
+        b.push_str("\n")
+    }
+    if rep.runtime.active {
+        b.push_str("GPU:     ")
+        b.push_str(rep.runtime.tier)
+        if rep.runtime.prized {
+            b.push_str(" [PRIZED]")
+        }
+        b.push_str(" — ")
+        b.push_str(rep.runtime.gpu_name)
+        b.push_str(" | VRAM ")
+        b.push_i64(rep.runtime.vram_used_mib)
+        b.push_str("/")
+        b.push_i64(rep.runtime.vram_total_mib)
+        b.push_str(" MiB | util=")
+        b.push_i64(rep.runtime.gpu_util_pct)
+        b.push_str("% | temp=")
+        b.push_i64(rep.runtime.gpu_temp_c)
+        b.push_str("C | CC=")
+        b.push_str(rep.runtime.compute_cap)
+        b.push_str(if rep.runtime.has_optix { " (OptiX)\n" } else { " (CUDA)\n" })
+        b.push_str("RUNTIME: ")
+        b.push_str(rep.runtime.runtime_name)
+        b.push_str(" | host=")
+        b.push_i64(rep.runtime.cpu_count)
+        b.push_str(" vCPU / ")
+        b.push_str("${rep.runtime.ram_gib}")
+        b.push_str(" GiB RAM / ")
+        b.push_str("${rep.runtime.disk_free_gib}")
+        b.push_str(" GiB free\n")
+        b.push_str("BILLING: ")
+        b.push_str("${rep.runtime.cu_balance}")
+        b.push_str(" CU | burn=")
+        b.push_str("${rep.runtime.burn_rate_hr}")
+        b.push_str(" CU/hr | token_exp=")
+        b.push_str(rep.runtime.token_expires_at)
+        b.push_str("\n")
+        if !rep.runtime.active_job_key.is_empty() {
+            b.push_str("RUNNING: ")
+            b.push_str(rep.runtime.active_job_key)
+            b.push_str(" (cell ")
+            b.push_i64(rep.runtime.active_cell_index)
+            b.push_str(")\n")
+        }
+    } else {
+        b.push_str("GPU:     NONE (no active runtime)\n")
+    }
+    b.push_str("QUEUE:   queued=")
+    b.push_u64(rep.queue.queued)
+    b.push_str(" running=")
+    b.push_u64(rep.queue.running)
+    b.push_str(" succeeded=")
+    b.push_u64(rep.queue.succeeded)
+    b.push_str(" failed=")
+    b.push_u64(rep.queue.failed)
+    b.push_str(" cancelled=")
+    b.push_u64(rep.queue.cancelled)
+    b.push_str("\n")
+    b.push_str("QUOTA:   create 1m=")
+    b.push_u64(rep.quota.used_1m)
+    b.push_str("/")
+    b.push_u64(rep.quota.limit_1m)
+    b.push_str(" 4h=")
+    b.push_u64(rep.quota.used_4h)
+    b.push_str("/")
+    b.push_u64(rep.quota.limit_4h)
+    b.push_str(" (rem=")
+    b.push_u64(rep.quota.remaining_4h)
+    b.push_str(") 24h=")
+    b.push_u64(rep.quota.used_24h)
+    b.push_str("/")
+    b.push_u64(rep.quota.limit_24h)
+    b.push_str("\n")
+    b.push_str("POLICY:  ")
+    b.push_str(rep.policy)
+    b.to_str() ?? ""
+}
+
+pub fn format_jobs_text(list: JobListView) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("JOBS: queued=")
+    b.push_u64(list.counts.queued)
+    b.push_str(" running=")
+    b.push_u64(list.counts.running)
+    b.push_str(" succeeded=")
+    b.push_u64(list.counts.succeeded)
+    b.push_str(" failed=")
+    b.push_u64(list.counts.failed)
+    b.push_str(" cancelled=")
+    b.push_u64(list.counts.cancelled)
+    b.push_str("\n")
+    let i: u64 = 0u64
+    while i < list.jobs.len() {
+        let j = list.jobs[i]
+        b.push_str("  ")
+        b.push_str(j.ticket_key)
+        b.push_str(" [")
+        b.push_str(j.status)
+        b.push_str("] P")
+        b.push_i64(j.priority)
+        b.push_str(" min=")
+        b.push_str(j.min_tier)
+        if j.needs_optix {
+            b.push_str(" optix")
+        }
+        b.push_str(" cells=")
+        b.push_u64(j.cell_count)
+        if !j.external_ticket.is_empty() {
+            b.push_str(" (")
+            b.push_str(j.external_ticket)
+            b.push_str(")")
+        }
+        b.push_str(" — ")
+        b.push_str(j.title)
+        b.push_str("\n")
+        i = i + 1u64
+    }
+    if list.truncated {
+        b.push_str("showing ")
+        b.push_u64(list.jobs.len())
+        b.push_str(" of ")
+        b.push_u64(list.total_matched)
+        b.push_str(" (pass --limit 0 for all)\n")
+    }
+    b.to_str() ?? ""
+}
+
+pub fn format_job_detail_text(j: JobDetailView) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(j.ticket_key)
+    b.push_str(" [")
+    b.push_str(j.status)
+    b.push_str("] — ")
+    b.push_str(j.title)
+    b.push_str("\n")
+    b.push_str("  priority=P")
+    b.push_i64(j.priority)
+    b.push_str(" min_tier=")
+    b.push_str(j.min_tier)
+    b.push_str(" optix=")
+    b.push_str(if j.needs_optix { "true" } else { "false" })
+    b.push_str(" by=")
+    b.push_str(j.submitted_by)
+    if !j.external_ticket.is_empty() {
+        b.push_str(" ticket=")
+        b.push_str(j.external_ticket)
+    }
+    b.push_str("\n")
+    if !j.gcs_prefix.is_empty() {
+        b.push_str("  gcs=gs://")
+        b.push_str(j.gcs_bucket)
+        b.push_str("/")
+        b.push_str(j.gcs_prefix)
+        b.push_str("\n")
+    }
+    b.push_str("  exit=")
+    b.push_i64(j.exit_code)
+    b.push_str(" cleanup_ok=")
+    b.push_str(if j.cleanup_ok { "true" } else { "false" })
+    b.push_str(" post_vram=")
+    b.push_i64(j.post_vram_mib)
+    b.push_str(" MiB post_disk_free=")
+    b.push_str("${j.post_disk_free_gib}")
+    b.push_str(" GiB\n")
+    if !j.error_msg.is_empty() {
+        b.push_str("  error=")
+        b.push_str(j.error_msg)
+        b.push_str("\n")
+    }
+    if !j.log_path.is_empty() {
+        b.push_str("  log=")
+        b.push_str(j.log_path)
+        b.push_str("\n")
+    }
+    let i: u64 = 0u64
+    while i < j.cells.len() {
+        let c = j.cells[i]
+        b.push_str("  cell[")
+        b.push_i64(c.cell_index)
+        b.push_str("] ")
+        b.push_str(c.name)
+        if c.is_cleanup {
+            b.push_str(" (auto-cleanup)")
+        }
+        b.push_str(" [")
+        b.push_str(c.status)
+        b.push_str("] rc=")
+        b.push_i64(c.exit_code)
+        b.push_str(" ")
+        b.push_i64(c.duration_ms)
+        b.push_str("ms\n")
+        i = i + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+pub fn format_guide_text() -> str {
+    """
+Plasma v0.1.0 — Blood 0.0.28 Colab GPU Daemon, SQLite Cell-Ticket Queue & MCP Server
+
+ARCHITECTURE:
+  Single-writer SQLite WAL DB (~/.config/plasma/plasma.db) + one background daemon (`plasma daemon`)
+  + native stdio MCP (`plasma mcp`) & CLI clients. Reuses `gcloud`, `curl`, and `colab` CLIs.
+
+GPU LADDER & POLICIES:
+  Default modeling ladder: G4 (96G Blackwell/OptiX) -> H100 (80G) -> A100:HIGHMEM (80G)
+                           -> A100:STANDARD (40G) -> L4 (24G/OptiX) -> T4:HIGHMEM (16G floor)
+  - Target tier is L4 or higher; T4 is the lowest tier ever acquired (never CPU).
+  - Landing on T4 automatically retries the L4+ ladder periodically when idle (unless --allow-t4-stay).
+  - GREEDY HOLD: L4/A100/H100/G4 are NEVER disconnected automatically — ONLY with explicit user approval.
+  - VM CLEANUP INVARIANT: Every job runs in /content/plasma/jobs/JOB-n with an automatic final cleanup
+    cell (rm -rf work dir, gc + torch.cuda.empty_cache, VRAM leak check -> auto kernel restart if stuck).
+  - GCS OUT-OF-BAND: Pass --gcs-prefix colab-staging/<job>/ (set PLASMA_GCS_BUCKET or --gcs-bucket).
+
+COMMON COMMANDS (add --json anywhere for machine output):
+  plasma daemon start [--profile modeling|compute|optix] [--allow-t4-stay]
+  plasma daemon run [--once]          # foreground daemon (boots -> adopts/acquires -> drains queue)
+  plasma status                       # daemon phase, live GPU, VRAM, burn rate, queue & quota
+  plasma quota                        # 2/min, 8/4h, 20/day create limits + CU balance
+  plasma submit --title "..." --file script.py [--min-tier L4] [--optix] [--gcs-prefix colab-staging/...]
+  plasma jobs [--status queued]       # list ticket queue & history
+  plasma job JOB-1                    # inspect ticket & per-cell results
+  plasma logs JOB-1 [--cell 0] [--tail 80]
+  plasma wait JOB-1                   # poll until terminal state
+  plasma cancel JOB-1                 # cancel queued/running ticket
+  plasma upgrade                      # nudge daemon to retry ladder when idle on T4
+  plasma disconnect --i-have-user-approval --reason "..."   # ONLY after explicit user approval
+  plasma mcp                          # start native stdio MCP server
+
+MCP TOOLS (9):
+  gpu_status, quota_status, submit_job, list_jobs, get_job, get_job_logs,
+  cancel_job, request_upgrade, approve_disconnect
+
+EXIT CODES: 0 = ok | 1 = policy/domain refusal or job failed | 2 = usage/DB/CLI runtime error
+"""
+}

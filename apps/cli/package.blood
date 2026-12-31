@@ -1,0 +1,14 @@
+Package {
+    name: "plasma_cli"
+    version: "0.1.0"
+    src: "src"
+    entry: "plasma_cli.main"
+    caps: [.Stdio, .Env, .Fs, .Clock, .Process, .Random]
+    test_caps: [.Stdio, .Env, .Fs, .Clock, .Random]
+    deps: [
+        Dep { name: "plasma_core", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "mcp", source: .Blood, caps: [] }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

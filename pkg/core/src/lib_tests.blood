@@ -1,0 +1,100 @@
+/// Pure unit tests for `plasma_core` (run via `blood test --guard`).
+namespace plasma_core
+
+test "default modeling ladder order and floor" {
+    let rungs = resolve_ladder("modeling", "", "")?
+    assert rungs.len() == 6u64
+    assert rungs[0].label == "G4"
+    assert rungs[0].has_optix
+    assert rungs[1].label == "H100"
+    assert !rungs[1].has_optix
+    assert rungs[2].label == "A100:HIGHMEM"
+    assert rungs[3].label == "A100:STANDARD"
+    assert rungs[4].label == "L4"
+    assert rungs[4].has_optix
+    assert rungs[5].label == "T4:HIGHMEM"
+}
+
+test "upgrade ladder above T4 targets L4 and higher" {
+    let up = upgrade_rungs_above_t4("modeling", "")?
+    assert up.len() == 5u64
+    assert up[0].label == "G4"
+    assert up[4].label == "L4"
+}
+
+test "t4 retry policy vs allow_t4_stay" {
+    assert tier_meets_target(GpuTier.G4, false)
+    assert tier_meets_target(GpuTier.L4, false)
+    assert !tier_meets_target(GpuTier.T4HighMem, false)
+    assert !tier_meets_target(GpuTier.T4Standard, false)
+    assert tier_meets_target(GpuTier.T4HighMem, true)
+    assert tier_meets_target(GpuTier.T4Standard, true)
+    assert tier_meets_job_min(GpuTier.L4, "L4")
+    assert !tier_meets_job_min(GpuTier.T4HighMem, "L4")
+    assert tier_meets_job_min(GpuTier.T4HighMem, "T4")
+    assert tier_meets_job_min(GpuTier.A100Standard, "A100")
+}
+
+test "api error classification" {
+    assert classify_api_error(500i64, "NO_RUNTIMES", "no free machine") == ApiDirective.StepDown
+    assert classify_api_error(8i64, "GRPC_8", "generic::resource_exhausted") == ApiDirective.StepDown
+    assert classify_api_error(412i64, "TOO_MANY_ACTIVE_RUNTIMES", "too many") == ApiDirective.AlreadyActive
+    assert classify_api_error(429i64, "RATE_LIMIT_EXCEEDED", "quota") == ApiDirective.RateLimited
+    assert classify_api_error(403i64, "SERVICE_DISABLED", "disabled") == ApiDirective.FatalAuth
+}
+
+test "gcs prefix guard enforces colab-staging isolation and blocks traversal" {
+    let ok = validate_gcs_prefix("colab-staging/ship-optix-bake/job1/")?
+    assert ok == "colab-staging/ship-optix-bake/job1/"
+    assert validate_gcs_prefix("")? == ""
+
+    let bad1 = try validate_gcs_prefix("backups/restic/config")
+    assert bad1 is .Err(_)
+    let bad2 = try validate_gcs_prefix("colab-staging/../backups/secret")
+    assert bad2 is .Err(_)
+    let bad3 = try validate_gcs_prefix("gs://bucket/colab-staging/x")
+    assert bad3 is .Err(_)
+    let bad4 = try validate_gcs_prefix("other-prefix/foo")
+    assert bad4 is .Err(_)
+}
+
+test "quota rolling windows and 2/min pacing" {
+    let now: i64 = 100_000i64
+    let events: Vec<i64> = [now - 5i64, now - 20i64, now - 400i64, now - 20_000i64]
+    let q = compute_quota_summary(events.view_of(), now)
+    assert q.used_1m == 2u64
+    assert q.used_4h == 3u64
+    assert q.remaining_4h == 5u64
+    assert q.used_24h == 4u64
+    assert q.remaining_24h == 16u64
+    assert q.wait_1m_s == 45i64
+    assert q.can_try_upgrade
+}
+
+test "secret redaction masks oauth and bearer tokens" {
+    let raw = "Header Authorization: Bearer ya29.a0AbCdEf12345_xyz and GCS_ACCESS_TOKEN=secret_tok_99 done"
+    let clean = redact_secrets(raw)
+    assert !clean.contains("a0AbCdEf12345")
+    assert !clean.contains("secret_tok_99")
+    assert clean.contains("<REDACTED>")
+}
+
+test "cleanup cell and marker extraction" {
+    let code = build_cleanup_cell_code("JOB-7", "print('extra')")
+    assert code.contains("/content/plasma/jobs/JOB-7")
+    assert code.contains("shutil.rmtree")
+    assert code.contains("torch.cuda.empty_cache()")
+    assert code.contains("__PLASMA_CLEANUP_JSON__:")
+
+    let sample = "line1\n__PLASMA_CLEANUP_JSON__:{\"cleanup_ok\":true}\nline3"
+    let extracted = extract_marker_json(sample, "__PLASMA_CLEANUP_JSON__:")
+    assert extracted is .Some(_)
+}
+
+test "log tail slicing" {
+    let sl = slice_log_tail("a\nb\nc\nd\ne", 2u64)
+    assert sl.total_lines == 5u64
+    assert sl.shown_lines == 2u64
+    assert sl.truncated
+    assert sl.text == "d\ne"
+}

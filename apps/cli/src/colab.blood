@@ -1,0 +1,982 @@
+/// Subprocess adapters reusing `gcloud`, `curl`, and `colab` CLIs (Requirement 4).
+/// Never stores long-lived secrets in SQLite or passes OAuth tokens in process argv.
+namespace plasma_cli
+
+const PUBLIC_API_BASE: str = "https://colaboratory.googleapis.com/v1beta"
+const TUNNEL_API_BASE: str = "https://colab.research.google.com/tun/m"
+
+pub struct ToolPaths {
+    pub gcloud: str
+    pub colab: str
+    pub curl: str
+}
+
+pub struct RemoteRuntimeInfo {
+    pub runtime_id: str
+    pub runtime_name: str
+    pub endpoint: str
+    pub proxy_url: str
+    pub token: str
+    pub token_expires_at: str
+    pub variant: str
+    pub accelerator: str
+    pub shape: str
+}
+
+pub struct CcuSnapshot {
+    pub current_balance: f64
+    pub burn_rate_hr: f64
+    pub active_assignments: i64
+    pub eligible_gpus: Vec<str>
+}
+
+pub struct CellExecOutcome {
+    pub exit_code: i64
+    pub timed_out: bool
+    pub duration_ms: i64
+    pub stdout: str
+    pub stderr: str
+}
+
+pub struct ProbeTelemetry {
+    pub hostname: str
+    pub python_ver: str
+    pub cpu_count: i64
+    pub ram_gib: f64
+    pub disk_free_gib: f64
+    pub gpu_name: str
+    pub vram_total_mib: i64
+    pub vram_used_mib: i64
+    pub gpu_util_pct: i64
+    pub gpu_temp_c: i64
+    pub compute_cap: str
+    pub torch_ver: str
+    pub cuda_ok: bool
+}
+
+pub struct CleanupTelemetry {
+    pub cleanup_ok: bool
+    pub dir_removed: bool
+    pub custom_error: str
+    pub post_vram_mib: i64
+    pub post_disk_free_gib: f64
+}
+
+pub struct ApiCallError {
+    pub status_code: i64
+    pub reason: str
+    pub msg: str
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/tmp"
+}
+
+pub fn default_state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PLASMA_STATE_DIR") {
+        .Some(v) => if !v.trim().is_empty() { v.trim().clone() } else { "${home_dir()}/.config/plasma" },
+        .None => "${home_dir()}/.config/plasma",
+    }
+}
+
+pub fn default_db_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PLASMA_DB") {
+        .Some(v) => if !v.trim().is_empty() { v.trim().clone() } else { "${default_state_dir()}/plasma.db" },
+        .None => "${default_state_dir()}/plasma.db",
+    }
+}
+
+pub fn default_gcs_bucket() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PLASMA_GCS_BUCKET") {
+        .Some(v) => v.trim().clone(),
+        .None => plasma_core.DEFAULT_GCS_BUCKET.clone(),
+    }
+}
+
+pub fn parent_dir(p: str) -> str {
+    let opt: Option<str> = try std.path.parent(p)
+    opt ?? ""
+}
+
+pub fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    let opt: Option<i64> = try std.num.parse_i64(s)
+    opt ?? fallback
+}
+
+pub fn colab_config_path_for(db_path: str) -> str {
+    let parent = parent_dir(db_path)
+    if parent.is_empty() {
+        "plasma_colab_sessions.json"
+    } else {
+        "${parent}/plasma_colab_sessions.json"
+    }
+}
+
+pub fn logs_dir_for(db_path: str) -> str {
+    let parent = parent_dir(db_path)
+    if parent.is_empty() { "logs" } else { "${parent}/logs" }
+}
+
+priv fn path_exists_safe(p: str) -> bool needs { std.sys.Fs } {
+    let opt: Option<bool> = try std.sys.Fs.exists(p)
+    opt ?? false
+}
+
+priv fn find_executable(name: str, extras: [str]) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if !path_env.is_empty() {
+        let parts = path_env.split(":")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let dir = parts[i].trim()
+            if !dir.is_empty() {
+                let cand = "${dir}/${name}"
+                if path_exists_safe(cand) {
+                    return cand
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < extras.len() {
+        let cand = extras[j]
+        if path_exists_safe(cand) {
+            return cand.clone()
+        }
+        j = j + 1u64
+    }
+    fail CliError { msg: "required CLI '${name}' not found on PATH" }
+}
+
+pub fn resolve_tools() -> ToolPaths needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let h = home_dir()
+    let gcloud_extras: Vec<str> = [
+        "/opt/homebrew/bin/gcloud",
+        "/usr/local/bin/gcloud",
+        "${h}/google-cloud-sdk/bin/gcloud",
+        "/opt/homebrew/share/google-cloud-sdk/bin/gcloud",
+    ]
+    let colab_extras: Vec<str> = [
+        "${h}/.local/bin/colab",
+        "/opt/homebrew/bin/colab",
+        "/usr/local/bin/colab",
+    ]
+    let curl_extras: Vec<str> = ["/usr/bin/curl", "/opt/homebrew/bin/curl"]
+    ToolPaths {
+        gcloud: find_executable("gcloud", gcloud_extras.view_of())?,
+        colab: find_executable("colab", colab_extras.view_of())?,
+        curl: find_executable("curl", curl_extras.view_of())?,
+    }
+}
+
+pub fn random_hex(n_bytes: u64) -> str needs { std.sys.Random } {
+    let raw_opt: Option<Vec<u8>> = try std.sys.Random.bytes(n_bytes)
+    let raw: Vec<u8> = raw_opt ?? []
+    if raw.is_empty() {
+        return "00000000"
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+pub fn random_uuid_v4() -> str needs { std.sys.Random } {
+    let h = random_hex(16u64)
+    if h.len() < 32u64 {
+        return "00000000-0000-4000-8000-000000000000"
+    }
+    "${h[0u64..8u64]}-${h[8u64..12u64]}-4${h[13u64..16u64]}-a${h[17u64..20u64]}-${h[20u64..32u64]}"
+}
+
+priv fn exit_code_i64(ex: std.sys.Exit) -> i64 {
+    match ex {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => 1i64,
+    }
+}
+
+priv fn run_cmd(program: str, args: [str], timeout_s: i64) -> std.sys.Output needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i = i + 1u64
+    }
+    if timeout_s > 0i64 {
+        std.sys.timeout(mut cmd, timeout_s.to_u64() * 1_000_000_000u64)
+    }
+    try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail CliError { msg: "failed to spawn ${program}: ${e}" }
+    }
+}
+
+@derive(std.Json)
+priv struct AdcFileHint {
+    quota_project_id: str = ""
+}
+
+pub fn resolve_quota_project(explicit: str, tools: ToolPaths) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    if !explicit.trim().is_empty() {
+        return explicit.trim().clone()
+    }
+    match std.sys.Env.var("COLAB_QUOTA_PROJECT") {
+        .Some(v) => if !v.trim().is_empty() { return v.trim().clone() },
+        .None => {}
+    }
+    let adc_path = "${home_dir()}/.config/gcloud/application_default_credentials.json"
+    let adc_opt: Option<str> = try std.sys.Fs.read_text(adc_path)
+    let adc_txt = adc_opt ?? ""
+    if !adc_txt.is_empty() {
+        let parsed = try std.json.decode<AdcFileHint>(adc_txt)
+        if parsed is .Ok(hint) && !hint.quota_project_id.trim().is_empty() {
+            return hint.quota_project_id.trim().clone()
+        }
+    }
+    let a: Vec<str> = ["config", "get-value", "project"]
+    let out = run_cmd(tools.gcloud, a.view_of(), 20i64)?
+    let p = out.stdout.trim()
+    if exit_code_i64(out.status) == 0i64 && !p.is_empty() && p != "(unset)" {
+        return p.clone()
+    }
+    fail CliError { msg: "could not resolve GCP quota project; pass --project or run `gcloud auth application-default set-quota-project <id>`" }
+}
+
+pub fn mint_adc_token(tools: ToolPaths) -> str needs { std.sys.Process } fails { CliError } {
+    let a: Vec<str> = ["auth", "application-default", "print-access-token"]
+    let out = run_cmd(tools.gcloud, a.view_of(), 25i64)?
+    let tok = out.stdout.trim()
+    if exit_code_i64(out.status) != 0i64 || tok.is_empty() {
+        fail CliError { msg: "gcloud ADC token mint failed: ${plasma_core.redact_secrets(out.stderr.trim())}" }
+    }
+    tok.clone()
+}
+
+pub fn mint_gcs_token(tools: ToolPaths) -> str needs { std.sys.Process } fails { CliError } {
+    let a: Vec<str> = ["auth", "print-access-token"]
+    let out = run_cmd(tools.gcloud, a.view_of(), 25i64)?
+    let tok = out.stdout.trim()
+    if exit_code_i64(out.status) == 0i64 && !tok.is_empty() {
+        return tok.clone()
+    }
+    mint_adc_token(tools)?
+}
+
+priv fn write_private_file(path: str, content: str) needs { std.sys.Fs } fails { CliError } {
+    let parent = parent_dir(path)
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail CliError { msg: "mkdir ${parent} failed: ${e}" }
+        }
+    }
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
+    } catch {
+        e => fail CliError { msg: "write ${path} failed: ${e}" }
+    }
+}
+
+priv struct HttpResp {
+    status: i64
+    body: str
+}
+
+/// Issue an HTTPS request via `/usr/bin/curl` using a temp config file so OAuth tokens never appear in argv.
+priv fn curl_json(
+    tools: ToolPaths,
+    state_dir: str,
+    method: str,
+    url: str,
+    token: str,
+    user_project: str,
+    body_json: str,
+    timeout_s: i64,
+) -> HttpResp needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let nonce = random_hex(8u64)
+    let cfg_path = "${state_dir}/.curl_${nonce}.cfg"
+    let body_path = "${state_dir}/.curl_${nonce}.body"
+    let cfg = std.bytes.Bytes.new()
+    cfg.push_str("silent\nshow-error\n")
+    cfg.push_str("header = \"Authorization: Bearer ")
+    cfg.push_str(token)
+    cfg.push_str("\"\nheader = \"Accept: application/json\"\n")
+    cfg.push_str("header = \"X-Colab-Client-Agent: colab-cli\"\n")
+    if !user_project.is_empty() {
+        cfg.push_str("header = \"X-Goog-User-Project: ")
+        cfg.push_str(user_project)
+        cfg.push_str("\"\n")
+    }
+    if !body_json.is_empty() {
+        cfg.push_str("header = \"Content-Type: application/json\"\n")
+    }
+    write_private_file(cfg_path, cfg.to_str() ?? "")?
+    defer { let _ = try std.sys.Fs.remove(cfg_path) }
+
+    let args: Vec<str> = [
+        "-K", cfg_path.clone(),
+        "-X", method.clone(),
+        "--max-time", "${timeout_s}",
+        "-w", "\n__HTTP_CODE__:%{http_code}",
+    ]
+    if !body_json.is_empty() {
+        write_private_file(body_path, body_json)?
+        args.push("--data-binary")
+        args.push("@${body_path}")
+    }
+    defer {
+        if !body_json.is_empty() {
+            let _ = try std.sys.Fs.remove(body_path)
+        }
+    }
+    args.push(url.clone())
+
+    let out = run_cmd(tools.curl, args.view_of(), timeout_s + 15i64)?
+    if out.timed_out || exit_code_i64(out.status) != 0i64 {
+        fail CliError { msg: "curl ${method} ${url} failed: ${plasma_core.redact_secrets(out.stderr.trim())}" }
+    }
+    let marker = "\n__HTTP_CODE__:"
+    let pos = try out.stdout.find(marker)
+    let raw_body = match pos {
+        .Ok(idx) => out.stdout[0u64..idx].clone(),
+        .Err(_) => out.stdout.clone(),
+    }
+    let code_str = match pos {
+        .Ok(idx) => out.stdout[(idx + marker.len())..out.stdout.len()].trim().clone(),
+        .Err(_) => "0",
+    }
+    let code = parse_i64_or(code_str, 0i64)
+    let stripped = if raw_body.starts_with(")]}'\n") {
+        raw_body[5u64..raw_body.len()].clone()
+    } else {
+        raw_body
+    }
+    HttpResp { status: code, body: stripped }
+}
+
+@derive(std.Json)
+priv struct RpcErrorDetail {
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct RpcErrorBody {
+    code: i64 = 0i64
+    message: str = ""
+    status: str = ""
+    details: Vec<RpcErrorDetail> = []
+}
+
+@derive(std.Json)
+priv struct RpcErrorEnvelope {
+    error: Option<RpcErrorBody> = .None
+}
+
+priv fn extract_rpc_reason(err: RpcErrorBody, fallback: str) -> str {
+    let reason = err.status.clone()
+    let i: u64 = 0u64
+    while i < err.details.len() {
+        if !err.details[i].reason.is_empty() {
+            reason = err.details[i].reason.clone()
+            break
+        }
+        i = i + 1u64
+    }
+    if reason.is_empty() && err.code != 0i64 {
+        return "GRPC_${err.code}"
+    }
+    if reason.is_empty() {
+        return fallback.clone()
+    }
+    reason
+}
+
+priv fn parse_api_error(status: i64, body: str) -> ApiCallError {
+    let env = try std.json.decode<RpcErrorEnvelope>(body)
+    if env is .Ok(e) {
+        if e.error is .Some(err) {
+            let reason = extract_rpc_reason(err, "HTTP_${status}")
+            return ApiCallError { status_code: status, reason: reason, msg: err.message }
+        }
+    }
+    ApiCallError {
+        status_code: status,
+        reason: "HTTP_${status}",
+        msg: plasma_core.cap_log_text(plasma_core.redact_secrets(body), 300u64),
+    }
+}
+
+@derive(std.Json)
+priv struct PubConnInfo {
+    url: str = ""
+    token: str = ""
+    expireTime: str = ""
+    endpoint: str = ""
+}
+
+@derive(std.Json)
+priv struct PubRuntimeSpec {
+    variant: str = "VARIANT_GPU"
+    accelerator: str = "NONE"
+    shape: str = "SHAPE_STANDARD"
+}
+
+@derive(std.Json)
+priv struct PubRuntime {
+    name: str = ""
+    connectionInfo: Option<PubConnInfo> = .None
+    runtimeSpec: Option<PubRuntimeSpec> = .None
+}
+
+@derive(std.Json)
+priv struct ListRuntimesResp {
+    runtimes: Vec<PubRuntime> = []
+}
+
+@derive(std.Json)
+priv struct RuntimeSpecEntry {
+    eligible: bool = false
+    key: Option<PubRuntimeSpec> = .None
+}
+
+@derive(std.Json)
+priv struct ListSpecsResp {
+    runtimeSpecs: Vec<RuntimeSpecEntry> = []
+}
+
+@derive(std.Json)
+priv struct OperationResp {
+    name: str = ""
+    done: bool = false
+    error: Option<RpcErrorBody> = .None
+    response: Option<PubRuntime> = .None
+}
+
+@derive(std.Json)
+priv struct CreateRuntimeReq {
+    runtimeSpec: PubRuntimeSpec
+}
+
+priv fn to_remote_info(r: PubRuntime) -> RemoteRuntimeInfo {
+    let conn = match r.connectionInfo {
+        .Some(c) => c.clone(),
+        .None => PubConnInfo {},
+    }
+    let spec = match r.runtimeSpec {
+        .Some(s) => s.clone(),
+        .None => PubRuntimeSpec {},
+    }
+    let rid = if r.name.starts_with("runtimes/") {
+        r.name[9u64..r.name.len()].clone()
+    } else {
+        r.name.clone()
+    }
+    let ep = if !conn.endpoint.is_empty() { conn.endpoint.clone() } else { rid.clone() }
+    let url = if conn.url.ends_with("/") { conn.url[0u64..(conn.url.len() - 1u64)].clone() } else { conn.url.clone() }
+    RemoteRuntimeInfo {
+        runtime_id: rid,
+        runtime_name: if r.name.starts_with("runtimes/") { r.name.clone() } else { "runtimes/${r.name}" },
+        endpoint: ep,
+        proxy_url: url,
+        token: conn.token.clone(),
+        token_expires_at: conn.expireTime.clone(),
+        variant: spec.variant.clone(),
+        accelerator: spec.accelerator.clone(),
+        shape: spec.shape.clone(),
+    }
+}
+
+pub fn list_public_runtimes(
+    tools: ToolPaths,
+    state_dir: str,
+    project: str,
+) -> Vec<RemoteRuntimeInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let tok = mint_adc_token(tools)?
+    let resp = curl_json(tools, state_dir, "GET", "${PUBLIC_API_BASE}/runtimes", tok, project, "", 30i64)?
+    if resp.status < 200i64 || resp.status >= 300i64 {
+        let e = parse_api_error(resp.status, resp.body)
+        fail CliError { msg: "list_runtimes failed (${e.reason}): ${e.msg}" }
+    }
+    if resp.body.trim().is_empty() || resp.body.trim() == "{}" {
+        return []
+    }
+    let decoded = try {
+        std.json.decode<ListRuntimesResp>(resp.body)?
+    } catch {
+        e => fail CliError { msg: "decode list_runtimes failed: ${e.format()}" }
+    }
+    let out: Vec<RemoteRuntimeInfo> = []
+    let i: u64 = 0u64
+    while i < decoded.runtimes.len() {
+        out.push(to_remote_info(decoded.runtimes[i].clone()))
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn list_eligible_specs(
+    tools: ToolPaths,
+    state_dir: str,
+    project: str,
+) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let tok = mint_adc_token(tools)?
+    let resp = curl_json(tools, state_dir, "GET", "${PUBLIC_API_BASE}/runtimespecs", tok, project, "", 30i64)?
+    if resp.status < 200i64 || resp.status >= 300i64 {
+        let e = parse_api_error(resp.status, resp.body)
+        fail CliError { msg: "list_runtimespecs failed (${e.reason}): ${e.msg}" }
+    }
+    let decoded = try {
+        std.json.decode<ListSpecsResp>(resp.body)?
+    } catch {
+        e => fail CliError { msg: "decode runtimespecs failed: ${e.format()}" }
+    }
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0u64
+    while i < decoded.runtimeSpecs.len() {
+        let entry = decoded.runtimeSpecs[i]
+        if entry.eligible {
+            if entry.key is .Some(k) {
+                out.push((k.accelerator.clone(), k.shape.clone()))
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn get_public_runtime(
+    tools: ToolPaths,
+    state_dir: str,
+    project: str,
+    runtime_name: str,
+) -> RemoteRuntimeInfo needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let tok = mint_adc_token(tools)?
+    let rn = if runtime_name.starts_with("runtimes/") { runtime_name.clone() } else { "runtimes/${runtime_name}" }
+    let resp = curl_json(tools, state_dir, "GET", "${PUBLIC_API_BASE}/${rn}", tok, project, "", 30i64)?
+    if resp.status < 200i64 || resp.status >= 300i64 {
+        let e = parse_api_error(resp.status, resp.body)
+        fail CliError { msg: "get_runtime ${rn} failed (${e.reason}): ${e.msg}" }
+    }
+    let decoded = try {
+        std.json.decode<PubRuntime>(resp.body)?
+    } catch {
+        e => fail CliError { msg: "decode get_runtime failed: ${e.format()}" }
+    }
+    to_remote_info(decoded)
+}
+
+pub fn delete_public_runtime(
+    tools: ToolPaths,
+    state_dir: str,
+    project: str,
+    runtime_name: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let tok = mint_adc_token(tools)?
+    let rn = if runtime_name.starts_with("runtimes/") { runtime_name.clone() } else { "runtimes/${runtime_name}" }
+    let resp = curl_json(tools, state_dir, "DELETE", "${PUBLIC_API_BASE}/${rn}?allowMissing=true", tok, project, "", 30i64)?
+    if resp.status < 200i64 || resp.status >= 300i64 {
+        let e = parse_api_error(resp.status, resp.body)
+        fail CliError { msg: "delete_runtime ${rn} failed (${e.reason}): ${e.msg}" }
+    }
+}
+
+/// Create ONE Colab runtime asynchronously via Public API (`POST /v1beta/runtimes` + LRO `:wait`).
+/// Cleans up `runtime_id` (`allowMissing=true`) ONLY if creation fails mid-flight.
+pub fn create_public_runtime(
+    tools: ToolPaths,
+    state_dir: str,
+    project: str,
+    runtime_id: str,
+    rung: plasma_core.LadderRung,
+    poll_limit_s: i64,
+) -> RemoteRuntimeInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { ApiCallError } {
+    let tok = try {
+        mint_adc_token(tools)?
+    } catch {
+        e => fail ApiCallError { status_code: 401i64, reason: "UNAUTHENTICATED", msg: e.msg }
+    }
+    let req_id = random_uuid_v4()
+    let body = std.json.encode(CreateRuntimeReq {
+        runtimeSpec: PubRuntimeSpec {
+            variant: rung.variant.clone(),
+            accelerator: rung.accelerator.clone(),
+            shape: rung.shape.clone(),
+        },
+    })
+    let url = "${PUBLIC_API_BASE}/runtimes?runtimeId=${runtime_id}&requestId=${req_id}"
+    let post_resp = try {
+        curl_json(tools, state_dir, "POST", url, tok, project, body, 60i64)?
+    } catch {
+        e => fail ApiCallError { status_code: 0i64, reason: "NETWORK_ERROR", msg: e.msg }
+    }
+    if post_resp.status < 200i64 || post_resp.status >= 300i64 {
+        fail parse_api_error(post_resp.status, post_resp.body)
+    }
+
+    let op = try {
+        std.json.decode<OperationResp>(post_resp.body)?
+    } catch {
+        e => fail ApiCallError { status_code: 500i64, reason: "BAD_OP_JSON", msg: e.format() }
+    }
+
+    let start_s = now_unix_s()
+    let poll_errors: i64 = 0i64
+    let op_name = op.name.clone()
+
+    while !op.done {
+        if (now_unix_s() - start_s) > poll_limit_s {
+            let _ = try delete_public_runtime(tools, state_dir, project, runtime_id)
+            fail ApiCallError { status_code: 504i64, reason: "DEADLINE_EXCEEDED", msg: "LRO ${op_name} exceeded ${poll_limit_s}s" }
+        }
+        let poll_tok_opt: Option<str> = try mint_adc_token(tools)
+        let wait_url = "${PUBLIC_API_BASE}/${op_name}:wait?timeout=30s"
+        let wait_res = match poll_tok_opt {
+            .Some(pt) => try curl_json(tools, state_dir, "GET", wait_url, pt, project, "", 45i64),
+            .None => try curl_json(tools, state_dir, "GET", wait_url, tok, project, "", 45i64),
+        }
+        match wait_res {
+            .Ok(wr) => {
+                if wr.status >= 200i64 && wr.status < 300i64 {
+                    poll_errors = 0i64
+                    op = try {
+                        std.json.decode<OperationResp>(wr.body)?
+                    } catch {
+                        e => {
+                            let _ = try delete_public_runtime(tools, state_dir, project, runtime_id)
+                            fail ApiCallError { status_code: 500i64, reason: "BAD_POLL_JSON", msg: e.format() }
+                        }
+                    }
+                } else if wr.status == 401i64 || wr.status == 403i64 {
+                    let _ = try delete_public_runtime(tools, state_dir, project, runtime_id)
+                    fail parse_api_error(wr.status, wr.body)
+                } else {
+                    poll_errors = poll_errors + 1i64
+                    if poll_errors >= 5i64 {
+                        let _ = try delete_public_runtime(tools, state_dir, project, runtime_id)
+                        fail parse_api_error(wr.status, wr.body)
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 4_000_000_000i64 })
+                }
+            }
+            .Err(ce) => {
+                poll_errors = poll_errors + 1i64
+                if poll_errors >= 5i64 {
+                    let _ = try delete_public_runtime(tools, state_dir, project, runtime_id)
+                    fail ApiCallError { status_code: 0i64, reason: "NETWORK_ERROR", msg: ce.msg }
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 4_000_000_000i64 })
+            }
+        }
+    }
+
+    if op.error is .Some(err) {
+        let _ = try delete_public_runtime(tools, state_dir, project, runtime_id)
+        let reason = extract_rpc_reason(err, "NO_RUNTIMES")
+        fail ApiCallError { status_code: err.code, reason: reason, msg: err.message }
+    }
+
+    match op.response {
+        .Some(rt) => to_remote_info(rt),
+        .None => {
+            let _ = try delete_public_runtime(tools, state_dir, project, runtime_id)
+            fail ApiCallError { status_code: 500i64, reason: "EMPTY_RESPONSE", msg: "LRO completed without runtime payload" }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct TunnelCcuResp {
+    currentBalance: f64 = 0.0
+    consumptionRateHourly: f64 = 0.0
+    assignmentsCount: i64 = 0i64
+    eligibleGpus: Vec<str> = []
+}
+
+pub fn get_ccu_snapshot(
+    tools: ToolPaths,
+    state_dir: str,
+) -> CcuSnapshot needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let tok = mint_adc_token(tools)?
+    let resp = curl_json(tools, state_dir, "GET", "${TUNNEL_API_BASE}/ccu-info?authuser=0", tok, "", "", 20i64)?
+    if resp.status < 200i64 || resp.status >= 300i64 {
+        fail CliError { msg: "ccu-info HTTP ${resp.status}" }
+    }
+    let decoded = try {
+        std.json.decode<TunnelCcuResp>(resp.body)?
+    } catch {
+        e => fail CliError { msg: "decode ccu-info failed: ${e.format()}" }
+    }
+    CcuSnapshot {
+        current_balance: decoded.currentBalance,
+        burn_rate_hr: decoded.consumptionRateHourly,
+        active_assignments: decoded.assignmentsCount,
+        eligible_gpus: decoded.eligibleGpus,
+    }
+}
+
+@derive(std.Json)
+priv struct TunnelProxy {
+    url: str = ""
+}
+
+@derive(std.Json)
+priv struct TunnelAssignment {
+    endpoint: str = ""
+    runtimeProxyInfo: Option<TunnelProxy> = .None
+}
+
+@derive(std.Json)
+priv struct TunnelAssignmentsResp {
+    assignments: Vec<TunnelAssignment> = []
+}
+
+pub fn find_tunnel_endpoint(
+    tools: ToolPaths,
+    state_dir: str,
+    proxy_url: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let tok_opt: Option<str> = try mint_adc_token(tools)
+    let tok = tok_opt ?? ""
+    if tok.is_empty() {
+        return ""
+    }
+    let resp = match try curl_json(tools, state_dir, "GET", "${TUNNEL_API_BASE}/assignments?authuser=0", tok, "", "", 20i64) {
+        .Ok(r) => r,
+        .Err(_) => return "",
+    }
+    if resp.status < 200i64 || resp.status >= 300i64 {
+        return ""
+    }
+    let decoded = match try std.json.decode<TunnelAssignmentsResp>(resp.body) {
+        .Ok(d) => d,
+        .Err(_) => return "",
+    }
+    let target = if proxy_url.ends_with("/") { proxy_url[0u64..(proxy_url.len() - 1u64)].clone() } else { proxy_url.clone() }
+    let i: u64 = 0u64
+    while i < decoded.assignments.len() {
+        let a = decoded.assignments[i]
+        if a.runtimeProxyInfo is .Some(p) {
+            let pu = if p.url.ends_with("/") { p.url[0u64..(p.url.len() - 1u64)].clone() } else { p.url.clone() }
+            if pu == target && !a.endpoint.is_empty() {
+                return a.endpoint.clone()
+            }
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct ColabSessionEntry {
+    name: str
+    token: str
+    url: str
+    endpoint: str
+    token_expires_at: str
+    variant: str
+    accelerator: str
+    machine_shape: str
+}
+
+/// Sync active runtime credentials into Plasma's isolated `colab-cli` session config.
+pub fn sync_colab_session_file(
+    config_path: str,
+    rt: RemoteRuntimeInfo,
+) needs { std.sys.Fs } fails { CliError } {
+    let short_var = if rt.variant == "VARIANT_GPU" { "GPU" } else if rt.variant == "VARIANT_TPU" { "TPU" } else { "DEFAULT" }
+    let short_shape = if rt.shape == "SHAPE_HIGHMEM" { "HIGH_RAM" } else { "STANDARD" }
+    let entry = ColabSessionEntry {
+        name: rt.runtime_id.clone(),
+        token: rt.token.clone(),
+        url: rt.proxy_url.clone(),
+        endpoint: rt.endpoint.clone(),
+        token_expires_at: rt.token_expires_at.clone(),
+        variant: short_var,
+        accelerator: rt.accelerator.clone(),
+        machine_shape: short_shape,
+    }
+    let m: Map<str, ColabSessionEntry> = Map.new()
+    m.insert(rt.runtime_id.clone(), move entry)
+    write_private_file(config_path, std.json.encode(m))?
+}
+
+/// Execute a Python cell on the hot GPU runtime via `colab --auth=adc --public-api exec -f <tmp.py>`.
+/// Injects `GCS_ACCESS_TOKEN` inside the ephemeral temp file (never in argv) and removes the file immediately.
+pub fn exec_remote_cell(
+    tools: ToolPaths,
+    state_dir: str,
+    colab_cfg_path: str,
+    runtime_id: str,
+    cell_code: str,
+    gcs_token: str,
+    timeout_s: i64,
+) -> CellExecOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { CliError } {
+    let nonce = random_hex(8u64)
+    let tmp_py = "${state_dir}/.cell_${nonce}.py"
+    let payload = std.bytes.Bytes.new()
+    if !gcs_token.is_empty() {
+        payload.push_str("import os as _plasma_os\n_plasma_os.environ['GCS_ACCESS_TOKEN'] = ")
+        payload.push_str(std.json.encode(gcs_token))
+        payload.push_str("\n")
+    }
+    payload.push_str(cell_code)
+    write_private_file(tmp_py, payload.to_str() ?? cell_code)?
+    defer { let _ = try std.sys.Fs.remove(tmp_py) }
+
+    let eff_timeout = if timeout_s <= 0i64 { plasma_core.DEFAULT_CELL_TIMEOUT_S } else { timeout_s }
+    let args: Vec<str> = [
+        "--auth=adc",
+        "--public-api",
+        "--config", colab_cfg_path.clone(),
+        "exec",
+        "-s", runtime_id.clone(),
+        "-f", tmp_py.clone(),
+        "--timeout", "${eff_timeout}",
+    ]
+    let out = run_cmd(tools.colab, args.view_of(), eff_timeout + 60i64)?
+    CellExecOutcome {
+        exit_code: exit_code_i64(out.status),
+        timed_out: out.timed_out,
+        duration_ms: out.elapsed_ms.to_i64(),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    }
+}
+
+/// Restart only the remote Jupyter kernel (preserves the precious GPU VM!).
+pub fn restart_remote_kernel(
+    tools: ToolPaths,
+    colab_cfg_path: str,
+    runtime_id: str,
+) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "--auth=adc",
+        "--public-api",
+        "--config", colab_cfg_path.clone(),
+        "restart-kernel",
+        "-s", runtime_id.clone(),
+    ]
+    match try run_cmd(tools.colab, args.view_of(), 60i64) {
+        .Ok(out) => exit_code_i64(out.status) == 0i64,
+        .Err(_) => false,
+    }
+}
+
+pub fn token_needs_refresh(expire_rfc3339: str, now_s: i64) -> bool {
+    if expire_rfc3339.trim().is_empty() {
+        return true
+    }
+    let parsed = try std.time.parse_rfc3339(expire_rfc3339.trim())
+    match parsed {
+        .Ok(ts) => {
+            let exp_s = ts.ns / 1_000_000_000i64
+            (exp_s - now_s) <= plasma_core.TOKEN_REFRESH_MARGIN_S
+        }
+        .Err(_) => true,
+    }
+}
+
+@derive(std.Json)
+priv struct ProbePayload {
+    hostname: str = ""
+    python: str = ""
+    cpu_count: i64 = 0i64
+    ram_gib: f64 = 0.0
+    disk_free_gib: f64 = 0.0
+    gpu_name: str = ""
+    vram_total_mib: i64 = 0i64
+    vram_used_mib: i64 = 0i64
+    gpu_util_pct: i64 = 0i64
+    gpu_temp_c: i64 = 0i64
+    compute_cap: str = ""
+    torch_ver: str = ""
+    cuda_ok: bool = false
+}
+
+pub fn parse_probe_telemetry(stdout: str) -> Option<ProbeTelemetry> {
+    let raw = match plasma_core.extract_marker_json(stdout, "__PLASMA_PROBE_JSON__:") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    match try std.json.decode<ProbePayload>(raw) {
+        .Ok(p) => .Some(ProbeTelemetry {
+            hostname: p.hostname,
+            python_ver: p.python,
+            cpu_count: p.cpu_count,
+            ram_gib: p.ram_gib,
+            disk_free_gib: p.disk_free_gib,
+            gpu_name: p.gpu_name,
+            vram_total_mib: p.vram_total_mib,
+            vram_used_mib: p.vram_used_mib,
+            gpu_util_pct: p.gpu_util_pct,
+            gpu_temp_c: p.gpu_temp_c,
+            compute_cap: p.compute_cap,
+            torch_ver: p.torch_ver,
+            cuda_ok: p.cuda_ok,
+        }),
+        .Err(_) => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct HeartbeatPayload {
+    gpu_name: str = ""
+    vram_total_mib: i64 = 0i64
+    vram_used_mib: i64 = 0i64
+    gpu_util_pct: i64 = 0i64
+    gpu_temp_c: i64 = 0i64
+    disk_free_gib: f64 = 0.0
+}
+
+pub fn parse_heartbeat_telemetry(stdout: str) -> Option<ProbeTelemetry> {
+    let raw = match plasma_core.extract_marker_json(stdout, "__PLASMA_HEARTBEAT_JSON__:") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    match try std.json.decode<HeartbeatPayload>(raw) {
+        .Ok(p) => .Some(ProbeTelemetry {
+            hostname: "",
+            python_ver: "",
+            cpu_count: 0i64,
+            ram_gib: 0.0,
+            disk_free_gib: p.disk_free_gib,
+            gpu_name: p.gpu_name,
+            vram_total_mib: p.vram_total_mib,
+            vram_used_mib: p.vram_used_mib,
+            gpu_util_pct: p.gpu_util_pct,
+            gpu_temp_c: p.gpu_temp_c,
+            compute_cap: "",
+            torch_ver: "",
+            cuda_ok: true,
+        }),
+        .Err(_) => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct CleanupPayload {
+    cleanup_ok: bool = false
+    dir_removed: bool = false
+    custom_error: str = ""
+    post_vram_mib: i64 = 0i64
+    post_disk_free_gib: f64 = 0.0
+}
+
+pub fn parse_cleanup_telemetry(stdout: str) -> Option<CleanupTelemetry> {
+    let raw = match plasma_core.extract_marker_json(stdout, "__PLASMA_CLEANUP_JSON__:") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    match try std.json.decode<CleanupPayload>(raw) {
+        .Ok(p) => .Some(CleanupTelemetry {
+            cleanup_ok: p.cleanup_ok,
+            dir_removed: p.dir_removed,
+            custom_error: p.custom_error,
+            post_vram_mib: p.post_vram_mib,
+            post_disk_free_gib: p.post_disk_free_gib,
+        }),
+        .Err(_) => .None,
+    }
+}

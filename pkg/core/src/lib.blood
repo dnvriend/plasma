@@ -1,0 +1,24 @@
+/// Plasma Core — pure domain logic for the Colab GPU daemon, greedy ladder,
+/// quota governor, GCS safety guard, cell-ticket orchestration, and output formatters.
+/// Zero I/O, zero `unsafe` (`caps: []`).
+namespace plasma_core
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_GCS_BUCKET: str = ""
+pub const ALLOWED_GCS_PREFIX: str = "colab-staging/"
+
+/// Measured GCP ServiceUsage quotas for `colaboratory.googleapis.com/create_runtime_requests`.
+pub const QUOTA_CREATE_PER_MIN: u64 = 2u64
+pub const QUOTA_CREATE_PER_4H: u64 = 8u64
+pub const QUOTA_CREATE_PER_DAY: u64 = 20u64
+pub const QUOTA_PER_MIN_COOLDOWN_S: i64 = 65i64
+
+/// Default daemon timing and hygiene thresholds.
+pub const DEFAULT_POLL_INTERVAL_S: i64 = 2i64
+pub const DEFAULT_HEARTBEAT_INTERVAL_S: i64 = 900i64
+pub const DEFAULT_T4_RETRY_INTERVAL_S: i64 = 900i64
+pub const DEFAULT_CELL_TIMEOUT_S: i64 = 1800i64
+pub const CLEANUP_CELL_TIMEOUT_S: i64 = 120i64
+pub const TOKEN_REFRESH_MARGIN_S: i64 = 600i64
+pub const VRAM_LEAK_HEAL_THRESHOLD_MIB: i64 = 2048i64
+pub const MAX_CELL_LOG_BYTES: u64 = 262_144u64
