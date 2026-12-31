@@ -80,3 +80,22 @@ Point any MCP client at `plasma mcp` (see [`.mcp.json`](.mcp.json)). Exposes 9 s
 | `cancel_job` | Cancel queued job or skip remaining cells and run cleanup on running job |
 | `request_upgrade` | Ask daemon to retry the `L4+` ladder when idle on temporary `T4` |
 | `approve_disconnect` | User-approval-gated runtime termination (`confirm_user_approved: true` required) |
+
+## Companion Menu Bar App ([PlasmaUI](https://github.com/dnvriend/plasma-ui))
+
+**[PlasmaUI](https://github.com/dnvriend/plasma-ui)** is a native macOS top-right menu bar companion app (`LSUIElement`, zero Dock icon) built 100% in pure Blood `0.0.28` + [Visual Blood](https://github.com/dnvriend/visual-blood):
+
+- Full-color Retina **pie chart** of scheduled jobs (Running / Succeeded / Failed / Cancelled / Queued) plus configurable stat readout (defaults to **queued jobs + acquired GPU tier**, e.g. `19 · L4`).
+- Click popover with live GPU telemetry, VRAM/GPU gauges, Swift Charts donut breakdown, Colab quota headroom, and filterable job table.
+- Dedicated **Job Log & Error Viewer** (`TLogViewer`) with ANSI-stripped tracebacks, silent-failure detection, and **Antigravity (`agy`) session ID attribution**.
+- macOS System Settings-aligned **Config…** panel persisted at `~/.config/plasma-ui/config.json`.
+
+
+## Companion Menu Bar App ([PlasmaUI](https://github.com/dnvriend/plasma-ui))
+
+Monitor your live Plasma Colab GPU and job queue directly from the macOS top-right menu bar with **[`dnvriend/plasma-ui`](https://github.com/dnvriend/plasma-ui)** (100% pure Blood `0.0.28` + [Visual Blood](https://github.com/dnvriend/visual-blood)):
+
+- Full-color Retina pie chart menu bar icon + configurable stat readout (**default: queued job count + acquired GPU tier**, e.g. `19 · L4`), zero Dock icon (`LSUIElement`).
+- Live popover with acquired GPU instance details, VRAM/GPU gauges, Scheduled Jobs donut chart, Colab quota headroom, and filterable job table.
+- Built-in **Job Log & Error Viewer** (`TLogViewer`) with ANSI-stripped tracebacks, silent-error extraction, and automatic **Antigravity (`agy`) session ID attribution** (powered by Plasma's automatic `ANTIGRAVITY_CONVERSATION_ID` capture + retroactive transcript correlation).
+- Native macOS System Settings-aligned **Config** panel (`TSettingsGroup`, persisted at `~/.config/plasma-ui/config.json`).
